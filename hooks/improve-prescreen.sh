@@ -385,7 +385,7 @@ _detect_dead_code() {
       local refs
       refs=$(printf '%s\n' "$files" | while IFS= read -r f; do
         [ -n "$f" ] && [ -f "$f" ] && grep -HIn -- "$symbol" "$f" 2>/dev/null
-      done | grep -v "^${file}:${lineno}:" || true)
+      done | awk -v self="${file}:${lineno}:" 'index($0, self) != 1' || true)
       local refcount
       refcount=$(printf '%s\n' "$refs" | grep -c . || true)
       if [ -z "$refs" ] || [ "$refcount" -eq 0 ]; then
