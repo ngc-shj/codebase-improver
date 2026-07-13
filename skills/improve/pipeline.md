@@ -267,21 +267,39 @@ commit count.
 **Push-time sensitive-file gate (committed history, not just the working tree).**
 The Step-4 scan only saw the working tree at first-commit time; a self-review fix
 commit (Step 6) or a post-gate verify command may have COMMITTED a secret-shaped
-file since. Before pushing, re-scan BOTH the working tree AND the full committed
-diff that will enter the PR:
+file since. Before pushing, re-scan the working tree AND every commit in the exact
+range `git push` will send — `<resolved-base>..<work-branch>`. Pass `--head
+<work-branch>` EXPLICITLY: a post-gate verify command can move `HEAD` off the work
+branch, so a scan keyed on the ambient `HEAD` would diff the wrong ref pair and
+read clean while the work branch still carries the secret (SEC-R5-CRIT-1).
 
 ```bash
-bash ~/.claude/hooks/improve-rollback.sh --scan-only --base <resolved-base>
+bash ~/.claude/hooks/improve-rollback.sh --scan-only \
+  --base <resolved-base> --head <work-branch>
 ```
 
-Exit 3 → a secret-shaped path is in the working tree or anywhere in
-`<resolved-base>...HEAD`; do NOT push. Decline the candidate (rollback), surface
-the paths, and do not open a PR. Exit 2 → the committed scan could not run
-(e.g. `<resolved-base>` does not resolve — a misconfigured `base_branch`); this
-is a run error, NOT a clean result: do NOT push, surface the message, fix the
-base resolution first. Exit 0 → clean, proceed.
+Exit 3 → a secret-shaped path is in the working tree or is INTRODUCED by any commit
+in `<resolved-base>..<work-branch>` (caught even if a later commit in the range
+deletes it — the blob still ships in history; SEC-R5-CRIT-2); do NOT push. Decline
+the candidate (rollback), surface the paths, and do not open a PR. Exit 2 → the
+scan could not run (e.g. `<resolved-base>`/`<work-branch>` does not resolve — a
+misconfigured `base_branch`); a run error, NOT a clean result: do NOT push, fix the
+ref resolution first. Exit 0 → clean, proceed.
+
+**Limitation (deferred):** this scan is FILENAME-only — it flags secret-*shaped*
+paths (`.env`, `*.pem`, `id_rsa*`, `credentials.json`). It cannot catch a secret
+embedded in an ordinarily-named file (a hardcoded key inside `config.py`). Content
+scanning (e.g. gitleaks over `<resolved-base>..<work-branch>`) is a recommended
+future enhancement, not implemented in v1.
+
+Then confirm HEAD is still on the work branch (defense-in-depth against a mid-run
+branch switch) and push:
 
 ```bash
+[ "$(git symbolic-ref --short HEAD 2>/dev/null)" = "<work-branch>" ] || {
+  # A verify command moved HEAD; never push from the wrong branch.
+  git checkout -q "<work-branch>"
+}
 git push -u <remote> <work-branch>
 ```
 

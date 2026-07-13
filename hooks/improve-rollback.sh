@@ -39,14 +39,53 @@
 #                      pipeline.md Step 4 to gate BEFORE any branch work
 #                      starts, reusing this file as the single scan
 #                      implementation (never duplicated).
-#   --scan-only --base <ref>   ALSO scans the COMMITTED diff <ref>...HEAD
-#                      for sensitive paths added/renamed/modified since
-#                      <ref> (SEC-R4-MAJOR-1: a committed secret is invisible
-#                      to a working-tree-only scan). A hit in EITHER the
-#                      working tree or the committed diff -> exit 3. Without
-#                      --base, --scan-only stays working-tree-only
-#                      (backward compatible); pipeline.md Step 7 is
-#                      responsible for passing --base at push time.
+#   --scan-only --base <ref> [--head <ref>]   ALSO scans the COMMITTED
+#                      history RANGE `<base>..<head>` (TWO-dot, never
+#                      three-dot) for sensitive paths INTRODUCED anywhere in
+#                      that range (SEC-R4-MAJOR-1, redesigned per
+#                      SEC-R5-CRIT-1/2 below). `--head` defaults to `HEAD`
+#                      only when omitted, for backward-compat callers that
+#                      truly mean "whatever branch is currently checked
+#                      out"; pipeline.md Step 7 MUST pass
+#                      `--head <work-branch>` explicitly at push time —
+#                      relying on the HEAD default there would silently
+#                      re-open SEC-R5-CRIT-1 (below) the moment anything
+#                      moves HEAD off the work branch. A hit in EITHER the
+#                      working tree or the committed range -> exit 3.
+#                      Without --base, --scan-only stays working-tree-only
+#                      (backward compatible).
+#
+#   Two bugs in the prior `<base>...HEAD` (three-dot) design, both
+#   redesigned here (SEC-R5):
+#
+#   SEC-R5-CRIT-1 (wrong ref entirely): the scan used the ambient `HEAD`,
+#   but `git push <remote> <work-branch>` sends `<work-branch>`, not
+#   whatever HEAD happens to be. A post-gate verify command (Step 5) runs
+#   arbitrary repo shell and can move HEAD to another branch (e.g. back to
+#   the base); a scan keyed on HEAD then diffs the WRONG ref pair and reads
+#   clean while the actual work branch still carries a committed secret that
+#   `git push ... <work-branch>` will ship. Fix: `--head` names the ref to
+#   scan explicitly — never inferred from ambient HEAD when the caller means
+#   the work branch.
+#
+#   SEC-R5-CRIT-2 (wrong diff shape): `<base>...HEAD` (three-dot) is the NET
+#   tree diff between the merge-base and the tip — it shows only what
+#   differs in the FINAL state. A secret ADDED in one commit and DELETED in
+#   a later commit, both within the same work branch, nets to "no
+#   difference" and is invisible to a three-dot diff, even though the
+#   secret's blob is fully committed and reachable in `git log -p
+#   <base>..<head>`, and `git push` ships that history. Fix: enumerate every
+#   commit in the TWO-dot range `<base>..<head>` and inspect what EACH ONE
+#   introduces, so an introduction is caught even if a later commit in the
+#   same range deletes it.
+#
+#   The load-bearing distinction (see _scan_sensitive_committed below): a
+#   file present in <base> and merely deleted by the work branch is NOT a
+#   hit (the work branch introduced nothing — appears only as D in the
+#   range, and D is never flagged). A file NOT in <base> that the work
+#   branch adds, modifies-into-existence, or renames/copies to a sensitive
+#   name IS a hit, in ANY commit in the range, even if a still-later commit
+#   in that same range deletes it again.
 #
 # Refusal cases for cmd_rollback (checked FIRST, in this order; each exits
 # nonzero WITHOUT deleting/committing/switching anything; message to stderr):
@@ -115,8 +154,16 @@ set -u
 usage() {
   cat >&2 <<'EOF'
 Usage: improve-rollback.sh --orig <branch> --work <branch> --record <file> [--base <branch>]
-       improve-rollback.sh --scan-only [--base <ref>]
-Exit: 0 ok / 2 refusal (nothing touched) / 3 sensitive-file guard abort (tree left dirty)
+       improve-rollback.sh --scan-only [--base <ref> [--head <ref>]]
+
+--scan-only --base <ref> scans the committed history RANGE <base>..<head>
+(two-dot) for sensitive paths INTRODUCED anywhere in that range, even if a
+later commit in the same range deletes them. --head defaults to HEAD only
+when omitted; the pipeline passes --head <work-branch> explicitly at push
+time so the scan always targets the branch being pushed, never whatever
+HEAD happens to be.
+
+Exit: 0 ok / 2 refusal or run-error (nothing touched) / 3 sensitive-file guard abort (tree left dirty)
 EOF
 }
 
@@ -274,78 +321,125 @@ _scan_sensitive() {
   return 1
 }
 
-# Scans the COMMITTED diff `<base>...HEAD` (git diff --name-status -z, the
-# NUL-separated form, same rationale as _scan_sensitive above) for
-# added/copied/renamed/modified sensitive paths — a secret committed by a
-# self-review fix commit or by an arbitrary repo verify/post-gate command is
-# otherwise invisible to a working-tree-only scan (SEC-R4-MAJOR-1). Reuses
-# _is_sensitive_path (the SAME classifier _scan_sensitive uses) so
-# classification logic is never duplicated. Prints matching paths (one per
-# line) on stdout; returns 1 if any were found, 0 otherwise. Must be called
-# with CWD inside the repo.
+# Scans the COMMITTED history RANGE `<base>..<head>` (TWO-dot — every commit
+# reachable from <head> but not from <base>, i.e. exactly what
+# `git push <remote> <head>` sends) for sensitive paths INTRODUCED by ANY
+# commit in that range (SEC-R4-MAJOR-1, redesigned per SEC-R5-CRIT-1/2 — see
+# the header comment for the full rationale). Reuses _is_sensitive_path (the
+# SAME classifier _scan_sensitive uses) so classification logic is never
+# duplicated. Prints matching paths (one per line) on stdout; returns 1 if
+# any were found, 0 otherwise. Must be called with CWD inside the repo.
 #
-# --name-status -z records are "STATUS\0PATH\0" for a plain add/modify, and
-# "R<score>\0OLDPATH\0NEWPATH\0" for a rename (status R/C is followed by TWO
-# NUL-terminated paths, not one). A pure deletion (status D) is deliberately
-# NOT scanned/flagged here: a file that existed in an earlier commit but is
-# absent from HEAD relative to <base> is being REMOVED, not introduced —
-# flagging a deletion would punish the exact cleanup this guard exists to
-# encourage, and the path's content is already reachable from history
-# regardless (a deletion cannot be used to smuggle a NEW secret into HEAD).
-# Returns: 0 clean, 1 sensitive hits (printed), 2 the diff could NOT run
-# (unresolvable base ref). Fails CLOSED (SEC-R4-NEW-1 / R44): a `git diff`
-# that errors out — e.g. an unresolvable `--base` reached verbatim from a
-# config base_branch override — must NOT read as "clean", or a committed
-# secret sails through the push-time gate. Mirrors cmd_surface_check's
-# fail-closed posture on a bad range (improve-prescreen.sh).
+# Why per-commit introductions, not a single <base>...HEAD (three-dot) diff:
+# a three-dot diff is the NET tree difference at the merge-base — a secret
+# added in one commit and deleted by a later commit in the SAME range nets
+# to nothing and would never appear, even though its blob is fully committed
+# and pushed. Scanning each commit's OWN introduction catches it regardless
+# of what a later commit in the range does.
+#
+# Mechanism: `git log --format=%H <base>..<head>` lists every commit in the
+# range (oldest..newest is irrelevant — every commit is inspected
+# independently); for each sha, `git diff-tree --no-commit-id --name-status
+# -z -M -C -m --root --diff-filter=AMRC -r <sha>` gives that COMMIT's own
+# introductions only — added (A), modified (M), rename-target (R, preceded
+# by the NUL-terminated old path), copy-target (C, likewise) — with -M/-C
+# enabling the same rename/copy detection `git diff` uses by default (verified:
+# diff-tree does NOT detect renames without -M, unlike plain `git diff`).
+# --diff-filter=AMRC excludes deletions (D) from git's own output, so a
+# commit that ONLY deletes a path (the base-preexisting-then-removed case)
+# produces empty output for that commit and is correctly never a hit — the
+# work branch introduced nothing there.
+#
+# SEC-R6-CRIT-1 (merge commits): `git diff-tree` on a MERGE commit produces
+# NO output by default — it exits 0, silently, so a secret introduced by the
+# merge's own conflict-resolution tree (present in the merge result but in
+# NEITHER parent, hence reachable via no single-parent commit in the range)
+# would sail through as "clean" while `git push` still ships it (verified via
+# a real push+clone round trip). `-m` makes diff-tree emit one diff PER PARENT
+# for merge commits, so a merge-introduced path appears as `A <path>` against
+# every parent that lacks it — caught. `-m` does NOT change single-parent
+# commit output (verified), and the per-parent duplication is harmless here
+# because classification is "any hit -> flag", so a path reported N times
+# still flags once. `--root` additionally surfaces the introductions of a
+# parentless (root) commit should the range ever include one (e.g. an
+# orphan-history work branch), which diff-tree otherwise emits as empty too.
+#
+# Records are "STATUS\0PATH\0" for A/M, and "R<score>\0OLDPATH\0NEWPATH\0" /
+# "C<score>\0OLDPATH\0NEWPATH\0" for a rename/copy (TWO NUL-terminated paths
+# follow the status). Only the NEW path is classified for R/C — the old path
+# already existed before this commit (either in <base>, in which case it
+# isn't an introduction, or introduced by an earlier commit in the range, in
+# which case that earlier commit's own scan already caught it).
+#
+# Returns: 0 clean, 1 sensitive hits (printed), 2 the range could NOT be
+# enumerated (unresolvable base/head ref, or a git failure mid-range). Fails
+# CLOSED (SEC-R4-NEW-1 / R44): any git failure enumerating the range must
+# NOT read as "clean", or a committed secret sails through the push-time
+# gate. Mirrors cmd_surface_check's fail-closed posture on a bad range
+# (improve-prescreen.sh).
 _scan_sensitive_committed() {
-  local base="$1"
-  # Validate the base resolves as a commit before diffing — a bad ref would
-  # otherwise make `git diff` exit nonzero with empty stdout (fail-open).
+  local base="$1" head="$2"
+  # Validate both ends resolve as commits before enumerating — a bad ref
+  # would otherwise make `git log`/`git diff-tree` exit nonzero (or silently
+  # enumerate nothing), either of which must fail closed, not clean.
   git rev-parse --verify --quiet "${base}^{commit}" >/dev/null 2>&1 || {
     echo "improve-rollback: committed scan base ref does not resolve: $base" >&2
     return 2
   }
-  # Write the NUL-delimited diff to a temp file so we can (a) check git's exit
-  # status — a bare process-substitution pipe would mask it (R44) — and (b)
-  # still parse NUL bytes, which command substitution cannot hold. base is
-  # already rev-parse-verified above, so this diff should not fail; if it
-  # somehow does, fail closed.
-  local difftmp
-  difftmp=$(mktemp "${TMPDIR:-/tmp}/improve-rb-diff.XXXXXX") || {
+  git rev-parse --verify --quiet "${head}^{commit}" >/dev/null 2>&1 || {
+    echo "improve-rollback: committed scan head ref does not resolve: $head" >&2
+    return 2
+  }
+
+  # Write the commit list to a temp file (NUL-safe throughout: command
+  # substitution would strip NULs from the per-commit diff-tree output
+  # later, so the same discipline is used here for consistency and to
+  # detect a `git log` failure via exit status, not empty stdout).
+  local shalist_tmp
+  shalist_tmp=$(mktemp "${TMPDIR:-/tmp}/improve-rb-range.XXXXXX") || {
     echo "improve-rollback: committed scan could not create a temp file" >&2
     return 2
   }
-  if ! git diff --name-status -z "${base}...HEAD" >"$difftmp" 2>/dev/null; then
-    rm -f "$difftmp"
-    echo "improve-rollback: committed scan git-diff failed for ${base}...HEAD" >&2
+  if ! git log --format=%H "${base}..${head}" >"$shalist_tmp" 2>/dev/null; then
+    rm -f "$shalist_tmp"
+    echo "improve-rollback: committed scan git-log failed for ${base}..${head}" >&2
     return 2
   fi
-  local hits="" status path old_path new_path
-  while IFS= read -r -d '' status; do
-    [ -n "$status" ] || continue
-    case "$status" in
-      R*|C*)
-        IFS= read -r -d '' old_path || break
-        IFS= read -r -d '' new_path || break
-        if _is_sensitive_path "$new_path"; then
-          hits="${hits}${new_path}"$'\n'
-        fi
-        ;;
-      D*)
-        # Net deletion in <base>...HEAD: read and discard the path, never
-        # flagged (see comment above).
-        IFS= read -r -d '' path || break
-        ;;
-      *)
-        IFS= read -r -d '' path || break
-        if _is_sensitive_path "$path"; then
-          hits="${hits}${path}"$'\n'
-        fi
-        ;;
-    esac
-  done < "$difftmp"
-  rm -f "$difftmp"
+
+  local hits="" sha difftmp status path old_path new_path
+  while IFS= read -r sha; do
+    [ -n "$sha" ] || continue
+    difftmp=$(mktemp "${TMPDIR:-/tmp}/improve-rb-diff.XXXXXX") || {
+      rm -f "$shalist_tmp"
+      echo "improve-rollback: committed scan could not create a temp file" >&2
+      return 2
+    }
+    if ! git diff-tree --no-commit-id --name-status -z -M -C -m --root --diff-filter=AMRC -r "$sha" >"$difftmp" 2>/dev/null; then
+      rm -f "$shalist_tmp" "$difftmp"
+      echo "improve-rollback: committed scan git-diff-tree failed for commit $sha" >&2
+      return 2
+    fi
+    while IFS= read -r -d '' status; do
+      [ -n "$status" ] || continue
+      case "$status" in
+        R*|C*)
+          IFS= read -r -d '' old_path || break
+          IFS= read -r -d '' new_path || break
+          if _is_sensitive_path "$new_path"; then
+            hits="${hits}${new_path}"$'\n'
+          fi
+          ;;
+        *)
+          IFS= read -r -d '' path || break
+          if _is_sensitive_path "$path"; then
+            hits="${hits}${path}"$'\n'
+          fi
+          ;;
+      esac
+    done < "$difftmp"
+    rm -f "$difftmp"
+  done < "$shalist_tmp"
+  rm -f "$shalist_tmp"
 
   [ -z "$hits" ] && return 0
   printf '%s' "$hits"
@@ -354,17 +448,28 @@ _scan_sensitive_committed() {
 
 # --scan-only: run the sensitive-file scan against the current repo's
 # working-tree porcelain state, and — when --base is given — ALSO against
-# the committed diff <base>...HEAD (SEC-R4-MAJOR-1). No --orig/--work
-# required. Same output contract as the guard inside cmd_rollback: silent +
-# exit 0 on a clean scan; offending paths (one per line) on stderr + exit 3
-# on a hit in EITHER scan. Repo is never touched.
+# the committed history range <base>..<head> (SEC-R4-MAJOR-1, redesigned per
+# SEC-R5). No --orig/--work required. Same output contract as the guard
+# inside cmd_rollback: silent + exit 0 on a clean scan; offending paths (one
+# per line) on stderr + exit 3 on a hit in EITHER scan. Repo is never
+# touched.
+#
+# --head defaults to HEAD only when --head is omitted (backward-compat for
+# callers that mean "the current branch"). pipeline.md Step 7 MUST pass
+# --head <work-branch> explicitly — see SEC-R5-CRIT-1 in the header comment:
+# scanning ambient HEAD instead of the actual work branch is exactly the bug
+# a mid-run branch switch (Step 5's arbitrary verify command) can exploit to
+# bypass this gate.
 cmd_scan_only() {
-  local base=""
+  local base="" head=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --base)
         [ $# -ge 2 ] || { echo "improve-rollback: --base needs a ref" >&2; return 2; }
         base="$2"; shift 2 ;;
+      --head)
+        [ $# -ge 2 ] || { echo "improve-rollback: --head needs a ref" >&2; return 2; }
+        head="$2"; shift 2 ;;
       *) echo "improve-rollback: --scan-only takes no further arguments" >&2; return 2 ;;
     esac
   done
@@ -380,12 +485,14 @@ cmd_scan_only() {
   fi
 
   if [ -n "$base" ]; then
+    local effective_head="${head:-HEAD}"
     local committed_hits committed_status
-    committed_hits=$(_scan_sensitive_committed "$base")
+    committed_hits=$(_scan_sensitive_committed "$base" "$effective_head")
     committed_status=$?
     if [ "$committed_status" -eq 2 ]; then
-      # Fail closed: the committed scan could not run (bad base ref). Do NOT
-      # report clean — that would let a committed secret past the push gate.
+      # Fail closed: the committed scan could not run (bad base/head ref).
+      # Do NOT report clean — that would let a committed secret past the
+      # push gate.
       return 2
     fi
     [ "$committed_status" -eq 1 ] && combined_hits="${combined_hits}${committed_hits}"

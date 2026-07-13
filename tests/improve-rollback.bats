@@ -499,17 +499,17 @@ make_work_branch() {
 # COMMITTED diff too before push (Step 7).
 # ============================================================
 
-@test "SEC-R4-MAJOR-1: committed .env vs base exits 3 via --scan-only --base, names .env" {
+@test "SEC-R4-MAJOR-1: committed .env vs base exits 3 via --scan-only --base --head, names .env" {
   make_repo
   make_work_branch "improve/2026-07-13-committed-env"
   in_repo "printf 'SECRET=x\n' > .env && git add -A && git commit -q -m 'oops committed secret'"
 
   # Working-tree is clean (the secret is committed, not dirty) — proves the
-  # hit comes from the committed-diff scan, not the porcelain scan.
+  # hit comes from the committed-range scan, not the porcelain scan.
   run_in_repo "git status --porcelain"
   [ -z "$output" ]
 
-  run_hook --scan-only --base trunk
+  run_hook --scan-only --base trunk --head improve/2026-07-13-committed-env
   [ "$status" -eq 3 ]
   [[ "$stderr" == *".env"* ]]
 
@@ -518,22 +518,22 @@ make_work_branch() {
   [ "$output" = "improve/2026-07-13-committed-env" ]
 }
 
-@test "SEC-R4-MAJOR-1: committed server.pem via rename vs base is caught by --scan-only --base" {
+@test "SEC-R4-MAJOR-1: committed server.pem via rename vs base is caught by --scan-only --base --head" {
   make_repo
   make_work_branch "improve/2026-07-13-committed-rename"
   in_repo "git mv src/main.txt server.pem && git commit -q -m 'renamed to a pem'"
 
-  run_hook --scan-only --base trunk
+  run_hook --scan-only --base trunk --head improve/2026-07-13-committed-rename
   [ "$status" -eq 3 ]
   [[ "$stderr" == *"server.pem"* ]]
 }
 
-@test "SEC-R4-MAJOR-1: clean committed history and clean tree exits 0 via --scan-only --base" {
+@test "SEC-R4-MAJOR-1: clean committed history and clean tree exits 0 via --scan-only --base --head" {
   make_repo
   make_work_branch "improve/2026-07-13-committed-clean"
   in_repo "echo change >> src/main.txt && git add -A && git commit -q -m 'ordinary change'"
 
-  run_hook --scan-only --base trunk
+  run_hook --scan-only --base trunk --head improve/2026-07-13-committed-clean
   [ "$status" -eq 0 ]
   [ -z "$stderr" ]
 }
@@ -553,18 +553,57 @@ make_work_branch() {
   [ -z "$stderr" ]
 }
 
-@test "SEC-R4-MAJOR-1: a sensitive file committed earlier then deleted by HEAD is NOT flagged (net absent from base...HEAD diff)" {
+@test "SEC-R5: --base without --head defaults to HEAD (documented backward-compatible behavior, HEAD still on work branch)" {
+  # Labeled backward-compat case: a caller that supplies --base but omits
+  # --head gets the pre-SEC-R5 behavior of scanning against ambient HEAD.
+  # This is safe ONLY when HEAD genuinely is the work branch (no mid-run
+  # branch switch) — pipeline.md Step 7 does not rely on this default; it
+  # always passes --head <work-branch> explicitly (SEC-R5-CRIT-1).
   make_repo
-  make_work_branch "improve/2026-07-13-committed-then-removed"
-  in_repo "printf 'SECRET=x\n' > .env && git add -A && git commit -q -m 'add secret'"
-  # Removing it is the desired cleanup outcome — a net deletion in the
-  # base...HEAD diff must not be punished by the guard that exists to
-  # encourage exactly this kind of fix.
-  in_repo "git rm -q .env && git commit -q -m 'remove secret'"
+  make_work_branch "improve/2026-07-14-head-default"
+  in_repo "printf 'SECRET=x\n' > .env && git add -A && git commit -q -m 'oops committed secret'"
 
   run_hook --scan-only --base trunk
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *".env"* ]]
+}
+
+@test "SEC-R5: a secret present in BASE and deleted by the work branch is NOT flagged (base-preexisting, not introduced)" {
+  # Corrected case (i) of the split ~556 test: the secret existed in <base>
+  # BEFORE the work branch was created; the work branch's only touch is a
+  # deletion. The work branch introduced nothing here — removing it is the
+  # desired cleanup outcome and must not be punished by the guard that
+  # exists to encourage exactly this kind of fix.
+  make_repo
+  in_repo "printf 'SECRET=x\n' > .env && git add -A && git commit -q -m 'secret already in base'"
+  make_work_branch "improve/2026-07-14-base-preexisting-removed"
+  in_repo "git rm -q .env && git commit -q -m 'remove pre-existing secret'"
+
+  run_hook --scan-only --base trunk --head improve/2026-07-14-base-preexisting-removed
   [ "$status" -eq 0 ]
   [ -z "$stderr" ]
+}
+
+@test "SEC-R5-CRIT-2: a secret ADDED then DELETED within the work branch IS flagged (introduced-then-deleted, range scan)" {
+  # Corrected case (ii) of the split ~556 test: this is the RED-proof
+  # scenario for SEC-R5-CRIT-2. The prior three-dot <base>...HEAD net-diff
+  # design nets this to "no difference" and misses it, even though the
+  # secret's blob is fully committed and reachable via
+  # `git log -p trunk..HEAD`, and `git push` would ship it. A per-commit
+  # range scan of <base>..<head> catches the introduction in the first
+  # commit regardless of what the second commit does.
+  make_repo
+  make_work_branch "improve/2026-07-14-added-then-removed"
+  in_repo "printf 'SECRET=x\n' > .env && git add -A && git commit -q -m 'add secret'"
+  in_repo "git rm -q .env && git commit -q -m 'remove secret'"
+
+  # Sanity: the secret blob is still reachable in the range's history.
+  run_in_repo "git log -p trunk..HEAD"
+  [[ "$output" == *"SECRET=x"* ]]
+
+  run_hook --scan-only --base trunk --head improve/2026-07-14-added-then-removed
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *".env"* ]]
 }
 
 # ============================================================
@@ -953,4 +992,129 @@ make_work_branch() {
   run_hook --scan-only --base trunk
   [ "$status" -eq 3 ]
   [[ "$stderr" == *"server.pem"* ]]
+}
+
+# ============================================================
+# SEC-R5: range-scan redesign (<base>..<head> two-dot, per-commit
+# introductions) — closes SEC-R5-CRIT-1 (scan targeted ambient HEAD, not the
+# work branch actually being pushed) and SEC-R5-CRIT-2 (three-dot net-diff
+# missed a secret added then deleted within the same work branch).
+# ============================================================
+
+@test "SEC-R5-CRIT-1: HEAD moved to base branch after a committed secret on work; --base --head still catches it (exit 3, names .env)" {
+  # RED-proof scenario: commit .env on the work branch, then move HEAD to
+  # trunk (simulating a post-gate verify command, Step 5, switching
+  # branches mid-run). `git push ... <work-branch>` would still ship the
+  # secret regardless of where HEAD currently sits. Scanning must target
+  # the work branch explicitly via --head, never the ambient HEAD.
+  make_repo
+  make_work_branch "improve/2026-07-14-head-moved"
+  in_repo "printf 'SECRET=x\n' > .env && git add -A && git commit -q -m 'oops committed secret'"
+  in_repo "git checkout -q trunk"
+
+  run_in_repo "git branch --show-current"
+  [ "$output" = "trunk" ]
+
+  run_hook --scan-only --base trunk --head improve/2026-07-14-head-moved
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *".env"* ]]
+
+  # Repo untouched: still on trunk (the hook must not switch branches).
+  run_in_repo "git branch --show-current"
+  [ "$output" = "trunk" ]
+}
+
+@test "SEC-R5: bad --head ref fails CLOSED (exit 2, not 0)" {
+  make_repo
+  make_work_branch "improve/2026-07-14-badhead"
+  in_repo "printf 'KEY\n' > server.pem && git add -A && git commit -q -m 'committed secret'"
+
+  run_hook --scan-only --base trunk --head no_such_head_ref_xyz
+  [ "$status" -eq 2 ]
+  [[ "$stderr" == *"does not resolve"* ]]
+}
+
+@test "SEC-R5: add-then-modify within range is flagged (both the introducing and the modifying commit report the hit)" {
+  # Per-commit range scanning legitimately reports the path once per commit
+  # that introduces/touches it (commit 1 adds .env, commit 2 modifies it) —
+  # this is a duplicate-hit, not a bypass or a false negative, and is
+  # distinct from the SEC-F-class dedup guarantees (which are about a
+  # single porcelain/diff-tree record, not about collapsing hits across
+  # separate commits). The load-bearing assertion is simply that the exit
+  # code and path are correct; a caller that wants a deduplicated path list
+  # can post-process the (sorted, small) hit output.
+  make_repo
+  make_work_branch "improve/2026-07-14-add-then-modify"
+  in_repo "printf 'SECRET=x\n' > .env && git add -A && git commit -q -m 'add secret'"
+  in_repo "printf 'SECRET=y\n' > .env && git add -A && git commit -q -m 'modify secret'"
+
+  run_hook --scan-only --base trunk --head improve/2026-07-14-add-then-modify
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *".env"* ]]
+}
+
+@test "SEC-R5: a file present in base and never touched by the work branch is not in the range diff at all (exit 0)" {
+  make_repo
+  in_repo "printf 'SECRET=x\n' > .env && git add -A && git commit -q -m 'secret already in base, never touched'"
+  make_work_branch "improve/2026-07-14-untouched"
+  in_repo "echo change >> src/main.txt && git add -A && git commit -q -m 'unrelated change'"
+
+  run_hook --scan-only --base trunk --head improve/2026-07-14-untouched
+  [ "$status" -eq 0 ]
+  [ -z "$stderr" ]
+}
+
+@test "SEC-R5: rename-introduced-then-deleted within range is flagged (introduction survives a later deletion)" {
+  make_repo
+  make_work_branch "improve/2026-07-14-rename-then-delete"
+  in_repo "git mv src/main.txt server.pem && git commit -q -m 'rename to pem'"
+  in_repo "git rm -q server.pem && git commit -q -m 'remove the pem'"
+
+  run_hook --scan-only --base trunk --head improve/2026-07-14-rename-then-delete
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"server.pem"* ]]
+}
+
+@test "SEC-R5: working-tree hit is still caught with the new --base/--head signature" {
+  make_repo
+  make_work_branch "improve/2026-07-14-worktree-still-works"
+  in_repo "printf 'SECRET=x\n' > .env"
+
+  run_hook --scan-only --base trunk --head improve/2026-07-14-worktree-still-works
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *".env"* ]]
+}
+
+@test "SEC-R6-CRIT-1: a secret introduced by a MERGE commit's own tree (in neither parent) IS flagged" {
+  make_repo
+  # A merge whose conflict-resolution tree adds .env — present in the merge
+  # result but in NEITHER parent, so no single-parent commit in the range
+  # carries it. diff-tree without -m emits nothing for a merge commit (exit 0,
+  # silent) → the pre-fix scan read clean while `git push` would still ship it.
+  make_work_branch "improve/2026-07-14-merge"
+  in_repo "echo w > wf && git add wf && git commit -q -m wc"
+  in_repo "git checkout -q -b sidebr trunk && echo s > sf && git add sf && git commit -q -m sc"
+  in_repo "git checkout -q improve/2026-07-14-merge"
+  in_repo "git merge -q --no-commit --no-ff sidebr || true"
+  in_repo "printf 'SECRET=y\n' > .env && git add .env && git commit -q -m 'merge + resolve introduces .env'"
+
+  # Prove the merge really is a merge and the secret is in neither parent.
+  run_in_repo "git rev-list --parents -n1 improve/2026-07-14-merge | wc -w"
+  [ "$output" -eq 3 ]
+
+  run_hook --scan-only --base trunk --head improve/2026-07-14-merge
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *".env"* ]]
+}
+
+@test "SEC-R6: a clean merge (no secret introduced) is not flagged" {
+  make_repo
+  make_work_branch "improve/2026-07-14-cleanmerge"
+  in_repo "echo w > wf && git add wf && git commit -q -m wc"
+  in_repo "git checkout -q -b sidebr2 trunk && echo s > sf && git add sf && git commit -q -m sc"
+  in_repo "git checkout -q improve/2026-07-14-cleanmerge"
+  in_repo "git merge -q --no-ff sidebr2 || true"
+
+  run_hook --scan-only --base trunk --head improve/2026-07-14-cleanmerge
+  [ "$status" -eq 0 ]
 }

@@ -302,7 +302,67 @@ All 3 findings fixed; none skipped. Suite 158 → 168 green. USER-F1/F2 verified
 sound by an independent adversarial re-review; SEC-R4-NEW-1 fixed and regression-
 tested (bad-base → exit 2, valid-base → exit 3).
 
+## Round 5 termination
+All 3 findings fixed; final suite 168/168 bats green at that point.
+
+---
+
+# Code Review: improve-pipeline — Rounds 6-7 (user security review 2 + verification)
+Date: 2026-07-14
+
+## Round 6 — user review 2: push-time gate scoped wrong (both Critical, live-repro'd)
+The Round-5 committed-secret scan was scoped wrong on two orthogonal axes — the
+"input scope" understanding was doubly incomplete.
+- **USER2-A [Critical]** the scan targeted the ambient `HEAD`, but `git push` sends
+  `<work-branch>`. A post-gate verify command (Step 5) can move HEAD to the base
+  branch; then `--scan-only --base trunk` diffs `trunk...HEAD` = empty while the
+  work branch still carries a committed `.env` that push ships. Fix: `--scan-only`
+  gains `--head <ref>`; the scan targets the explicit work branch; pipeline Step 7
+  passes `--head <work-branch>` and adds a pre-push `HEAD==work` guard.
+- **USER2-B [Critical]** the scan used THREE-dot `<base>...HEAD` (net tree diff), so
+  a secret ADDED-then-DELETED within the work branch nets to nothing and is missed,
+  though its blob ships in history. Fix: enumerate the TWO-dot range
+  `<base>..<head>` per commit and flag INTRODUCTIONS (A/M/R-new/C-new); a deletion
+  is never a hit, so a base-preexisting secret the work branch removes is correctly
+  ignored while a within-range introduction is caught even if later deleted.
+- Also corrected a bats test that had ENSHRINED the USER2-B unsafe behavior as a
+  happy path — split into (i) base-preexisting-then-deleted → not flagged, (ii)
+  within-range added-then-deleted → flagged (red-provable).
+
+## Round 7 — verification: merge-commit gap (Critical, live-repro'd via push+clone)
+Adversarial re-review of the range-scan confirmed USER2-A/B sound across 9/10 attack
+cases but found a 10th:
+- **SEC-R6-CRIT-1 [Critical, R44 class]** `git diff-tree` on a MERGE commit emits NO
+  output by default (exits 0 silently). A secret introduced by the merge's own
+  conflict-resolution tree — present in the merge result but in NEITHER parent, so
+  reachable via no single-parent commit in the range — bypassed the per-commit scan
+  entirely (verified by a real push+clone round trip: the secret was readable in the
+  clone while the gate reported clean). Same R44 class as prior fail-open bugs: a git
+  "success" that silently omits content, not a hard failure the exit-status check
+  could catch. Fix: add `-m` (per-parent diff for merges — the merge-introduced path
+  appears as `A` against every parent lacking it) and `--root` (parentless commits)
+  to the diff-tree call. `-m` does not alter single-parent output; per-parent
+  duplication is harmless (any hit → flag once). 2 new bats cases (merge-introduced
+  → flagged, red-proven against the pre-`-m` code; clean merge → not flagged).
+- Verified NOT gaps: rename-FROM a base-preexisting secret to an innocuous name →
+  not flagged (by design — the work branch introduced nothing; a base-preexisting
+  secret is out of scope for an introduction-only gate); surface-check's three-dot +
+  ambient-HEAD is correct for ITS purpose (net API surface, and it runs at Step 5
+  before the HEAD-drift window opens at Step 6) — not a sibling of this bug.
+
+## Documented limitation (deferred)
+The push-time scan is FILENAME-only: it flags secret-*shaped* paths, not a secret
+embedded in an ordinarily-named file. Content scanning (gitleaks over
+`<base>..<work-branch>`) is a recommended future enhancement, recorded in pipeline.md
+Step 7 and not implemented in v1.
+
 ## Final termination
-Phase-3 grand total: 24 findings (5 Critical, 11 Major, 8 Minor) across 5 review
-passes (3 triangulate rounds + 1 convergence round + 1 user-review round), plus the
-classifier root-cause redesign. All fixed; final suite 168/168 bats green.
+Phase-3 grand total: 27 findings (7 Critical, 11 Major, 9 Minor) across 7 review
+passes (3 triangulate + 1 convergence + 2 user-review + 1 verification), plus the
+classifier root-cause redesign and the range-scan redesign. All fixed; final suite
+178/178 bats green. Recurring lesson (memory): the sensitive-file guard was evaded
+along THREE independent axes — input DECORATION (filename spelling, 4×), input SCOPE
+(working-tree vs committed history; HEAD vs push target; net-diff vs history range),
+and git-plumbing COMPLETENESS (diff-tree silent on merges). Reviewing one axis
+exhaustively does not close the others; vary the axis, and treat every "git succeeded
+with empty output" as a potential R44 fail-open.
