@@ -8,29 +8,30 @@
 # place those three mutating git operations are chained for rollback.
 #
 # Usage:
-#   improve-rollback.sh --orig <branch> --work <branch> [--base <branch>]
-#                        [--record <file>]
-#   improve-rollback.sh --scan-only
+#   improve-rollback.sh --orig <branch> --work <branch> --record <file>
+#                        [--base <branch>]
+#   improve-rollback.sh --scan-only [--base <ref>]
 #
 #   --orig <branch>   branch to restore (ORIG_BRANCH, recorded at Step 0)
 #   --work <branch>   work branch to WIP-commit-and-delete
 #   --base <branch>   optional; the resolved base branch, checked only for
 #                      the work==base refusal case
-#   --record <file>   optional; path to a run-state file the caller writes
-#                      at branch-creation time (Step 3), containing exactly
-#                      two lines:
+#   --record <file>   MANDATORY for rollback (cmd_rollback; --scan-only does
+#                      not use it at all). Path to a run-state file the
+#                      caller writes at branch-creation time (Step 3),
+#                      containing exactly two lines:
 #                        work=<branch-name>
 #                        created_from=<sha>
 #                      This is the mechanical realization of the plan's
 #                      "<work-branch> is the literal name recorded at step 3
-#                      in the run tmpdir, never guessed by pattern" — when
-#                      given, rollback refuses unless the file is readable
-#                      and its work= line matches --work exactly. Omitting
-#                      --record skips this specific confirmation (the
-#                      caller may still be trusted to pass the correct
-#                      --work value; the other refusal cases still apply).
-#   --scan-only       runs ONLY the sensitive-file scan (below) against the
-#                      CURRENT repo's porcelain state — no --orig/--work
+#                      in the run tmpdir, never guessed by pattern" — rollback
+#                      refuses unless the file is readable, its work= line
+#                      matches --work exactly, AND --work's current HEAD
+#                      descends from created_from (SEC-R4-CRIT-1: without
+#                      this a WIP-commit could land on a rewritten/foreign
+#                      history that merely happens to share the branch name).
+#   --scan-only       runs the sensitive-file scan against the CURRENT
+#                      repo's working-tree porcelain state — no --orig/--work
 #                      required, nothing else in this file executes. Same
 #                      output contract as the guard inside rollback: exit 0
 #                      and silent on a clean scan, exit 3 with the offending
@@ -38,15 +39,37 @@
 #                      pipeline.md Step 4 to gate BEFORE any branch work
 #                      starts, reusing this file as the single scan
 #                      implementation (never duplicated).
+#   --scan-only --base <ref>   ALSO scans the COMMITTED diff <ref>...HEAD
+#                      for sensitive paths added/renamed/modified since
+#                      <ref> (SEC-R4-MAJOR-1: a committed secret is invisible
+#                      to a working-tree-only scan). A hit in EITHER the
+#                      working tree or the committed diff -> exit 3. Without
+#                      --base, --scan-only stays working-tree-only
+#                      (backward compatible); pipeline.md Step 7 is
+#                      responsible for passing --base at push time.
 #
-# Refusal cases (checked FIRST, in this order; each exits nonzero WITHOUT
-# deleting/committing/switching anything; message to stderr):
+# Refusal cases for cmd_rollback (checked FIRST, in this order; each exits
+# nonzero WITHOUT deleting/committing/switching anything; message to stderr):
 #   1. --work equals --orig                        -> exit 2
 #   2. --work equals --base (when --base supplied)  -> exit 2
 #   3. --orig branch does not exist                 -> exit 2
 #   4. --work branch does not exist                 -> exit 2
-#   5. --record given but missing/unreadable, or its work= line does not
-#      match --work                                 -> exit 2
+#   5. --record missing (no longer optional)        -> exit 2
+#   6. --record file unreadable, or its work= line does not match --work,
+#      or its created_from= line is missing/malformed, or --work's HEAD
+#      does not descend from created_from            -> exit 2
+#   7. HEAD is not currently on --work (detached, or on any other branch,
+#      including a branch switch caused mid-run by an arbitrary repo verify
+#      command) -> exit 2. This is the core SEC-R4-CRIT-1 fix: the
+#      WIP-commit below must never be able to land anywhere but the work
+#      branch, and checking existence of --orig/--work is not sufficient —
+#      HEAD itself must be confirmed on --work immediately before the first
+#      mutating git op.
+# The HEAD==work check is ordered LAST among refusals (after the
+# --record/created_from checks) so that a record mismatch is reported with
+# its own specific message even when HEAD has also drifted; both are cheap,
+# read-only checks and their relative order does not change what gets
+# mutated (nothing, in either order).
 #
 # Sensitive-file guard (SEC-R2-F2, hardened by SEC-R3-CRIT-1), checked
 # BEFORE any WIP-commit: new/modified/renamed paths from
@@ -91,8 +114,8 @@ set -u
 
 usage() {
   cat >&2 <<'EOF'
-Usage: improve-rollback.sh --orig <branch> --work <branch> [--base <branch>] [--record <file>]
-       improve-rollback.sh --scan-only
+Usage: improve-rollback.sh --orig <branch> --work <branch> --record <file> [--base <branch>]
+       improve-rollback.sh --scan-only [--base <ref>]
 Exit: 0 ok / 2 refusal (nothing touched) / 3 sensitive-file guard abort (tree left dirty)
 EOF
 }
@@ -251,20 +274,126 @@ _scan_sensitive() {
   return 1
 }
 
-# --scan-only: run ONLY the sensitive-file scan against the current repo's
-# porcelain state. No --orig/--work required. Same output contract as the
-# guard inside cmd_rollback: silent + exit 0 on a clean scan; offending
-# paths (one per line) on stderr + exit 3 on a hit. Repo is never touched.
+# Scans the COMMITTED diff `<base>...HEAD` (git diff --name-status -z, the
+# NUL-separated form, same rationale as _scan_sensitive above) for
+# added/copied/renamed/modified sensitive paths — a secret committed by a
+# self-review fix commit or by an arbitrary repo verify/post-gate command is
+# otherwise invisible to a working-tree-only scan (SEC-R4-MAJOR-1). Reuses
+# _is_sensitive_path (the SAME classifier _scan_sensitive uses) so
+# classification logic is never duplicated. Prints matching paths (one per
+# line) on stdout; returns 1 if any were found, 0 otherwise. Must be called
+# with CWD inside the repo.
+#
+# --name-status -z records are "STATUS\0PATH\0" for a plain add/modify, and
+# "R<score>\0OLDPATH\0NEWPATH\0" for a rename (status R/C is followed by TWO
+# NUL-terminated paths, not one). A pure deletion (status D) is deliberately
+# NOT scanned/flagged here: a file that existed in an earlier commit but is
+# absent from HEAD relative to <base> is being REMOVED, not introduced —
+# flagging a deletion would punish the exact cleanup this guard exists to
+# encourage, and the path's content is already reachable from history
+# regardless (a deletion cannot be used to smuggle a NEW secret into HEAD).
+# Returns: 0 clean, 1 sensitive hits (printed), 2 the diff could NOT run
+# (unresolvable base ref). Fails CLOSED (SEC-R4-NEW-1 / R44): a `git diff`
+# that errors out — e.g. an unresolvable `--base` reached verbatim from a
+# config base_branch override — must NOT read as "clean", or a committed
+# secret sails through the push-time gate. Mirrors cmd_surface_check's
+# fail-closed posture on a bad range (improve-prescreen.sh).
+_scan_sensitive_committed() {
+  local base="$1"
+  # Validate the base resolves as a commit before diffing — a bad ref would
+  # otherwise make `git diff` exit nonzero with empty stdout (fail-open).
+  git rev-parse --verify --quiet "${base}^{commit}" >/dev/null 2>&1 || {
+    echo "improve-rollback: committed scan base ref does not resolve: $base" >&2
+    return 2
+  }
+  # Write the NUL-delimited diff to a temp file so we can (a) check git's exit
+  # status — a bare process-substitution pipe would mask it (R44) — and (b)
+  # still parse NUL bytes, which command substitution cannot hold. base is
+  # already rev-parse-verified above, so this diff should not fail; if it
+  # somehow does, fail closed.
+  local difftmp
+  difftmp=$(mktemp "${TMPDIR:-/tmp}/improve-rb-diff.XXXXXX") || {
+    echo "improve-rollback: committed scan could not create a temp file" >&2
+    return 2
+  }
+  if ! git diff --name-status -z "${base}...HEAD" >"$difftmp" 2>/dev/null; then
+    rm -f "$difftmp"
+    echo "improve-rollback: committed scan git-diff failed for ${base}...HEAD" >&2
+    return 2
+  fi
+  local hits="" status path old_path new_path
+  while IFS= read -r -d '' status; do
+    [ -n "$status" ] || continue
+    case "$status" in
+      R*|C*)
+        IFS= read -r -d '' old_path || break
+        IFS= read -r -d '' new_path || break
+        if _is_sensitive_path "$new_path"; then
+          hits="${hits}${new_path}"$'\n'
+        fi
+        ;;
+      D*)
+        # Net deletion in <base>...HEAD: read and discard the path, never
+        # flagged (see comment above).
+        IFS= read -r -d '' path || break
+        ;;
+      *)
+        IFS= read -r -d '' path || break
+        if _is_sensitive_path "$path"; then
+          hits="${hits}${path}"$'\n'
+        fi
+        ;;
+    esac
+  done < "$difftmp"
+  rm -f "$difftmp"
+
+  [ -z "$hits" ] && return 0
+  printf '%s' "$hits"
+  return 1
+}
+
+# --scan-only: run the sensitive-file scan against the current repo's
+# working-tree porcelain state, and — when --base is given — ALSO against
+# the committed diff <base>...HEAD (SEC-R4-MAJOR-1). No --orig/--work
+# required. Same output contract as the guard inside cmd_rollback: silent +
+# exit 0 on a clean scan; offending paths (one per line) on stderr + exit 3
+# on a hit in EITHER scan. Repo is never touched.
 cmd_scan_only() {
+  local base=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --base)
+        [ $# -ge 2 ] || { echo "improve-rollback: --base needs a ref" >&2; return 2; }
+        base="$2"; shift 2 ;;
+      *) echo "improve-rollback: --scan-only takes no further arguments" >&2; return 2 ;;
+    esac
+  done
+
   git rev-parse --is-inside-work-tree >/dev/null 2>&1 || {
     echo "improve-rollback: not inside a git work tree" >&2
     return 2
   }
 
-  local sensitive_hits
+  local sensitive_hits combined_hits=""
   if ! sensitive_hits=$(_scan_sensitive); then
-    echo "improve-rollback: sensitive-shaped file(s) found in the work tree:" >&2
-    printf '%s\n' "$sensitive_hits" | while IFS= read -r p; do
+    combined_hits="${combined_hits}${sensitive_hits}"
+  fi
+
+  if [ -n "$base" ]; then
+    local committed_hits committed_status
+    committed_hits=$(_scan_sensitive_committed "$base")
+    committed_status=$?
+    if [ "$committed_status" -eq 2 ]; then
+      # Fail closed: the committed scan could not run (bad base ref). Do NOT
+      # report clean — that would let a committed secret past the push gate.
+      return 2
+    fi
+    [ "$committed_status" -eq 1 ] && combined_hits="${combined_hits}${committed_hits}"
+  fi
+
+  if [ -n "$combined_hits" ]; then
+    echo "improve-rollback: sensitive-shaped file(s) found:" >&2
+    printf '%s\n' "$combined_hits" | while IFS= read -r p; do
       [ -n "$p" ] && echo "  $p" >&2
     done
     return 3
@@ -322,17 +451,39 @@ cmd_rollback() {
     return 2
   fi
 
-  if [ -n "$record" ]; then
-    if [ ! -r "$record" ]; then
-      echo "improve-rollback: refusing — --record file missing or unreadable: $record" >&2
-      return 2
-    fi
-    local recorded_work
-    recorded_work=$(sed -n 's/^work=//p' "$record" | head -n1)
-    if [ "$recorded_work" != "$work" ]; then
-      echo "improve-rollback: refusing — --record file does not confirm --work ($work); recorded work=${recorded_work:-<none>}" >&2
-      return 2
-    fi
+  [ -n "$record" ] || { echo "improve-rollback: refusing — --record is required" >&2; return 2; }
+
+  if [ ! -r "$record" ]; then
+    echo "improve-rollback: refusing — --record file missing or unreadable: $record" >&2
+    return 2
+  fi
+  local recorded_work recorded_created_from
+  recorded_work=$(sed -n 's/^work=//p' "$record" | head -n1)
+  if [ "$recorded_work" != "$work" ]; then
+    echo "improve-rollback: refusing — --record file does not confirm --work ($work); recorded work=${recorded_work:-<none>}" >&2
+    return 2
+  fi
+  recorded_created_from=$(sed -n 's/^created_from=//p' "$record" | head -n1)
+  if [ -z "$recorded_created_from" ] || ! git cat-file -e "${recorded_created_from}^{commit}" 2>/dev/null; then
+    echo "improve-rollback: refusing — --record file's created_from= is missing or not a valid commit" >&2
+    return 2
+  fi
+  if ! git merge-base --is-ancestor "$recorded_created_from" "refs/heads/$work" 2>/dev/null; then
+    echo "improve-rollback: refusing — work branch ($work) head does not descend from recorded created_from ($recorded_created_from)" >&2
+    return 2
+  fi
+
+  # --- HEAD must currently be ON --work, checked LAST among refusals ---
+  # (SEC-R4-CRIT-1) Existence checks above are not enough: an arbitrary repo
+  # verify command run earlier in the pipeline can leave HEAD on a different
+  # branch (including --orig/main) while --work still exists. The WIP-commit
+  # below must only ever land on --work, so HEAD is confirmed exactly here,
+  # immediately before the first mutating git op.
+  local current_branch
+  current_branch=$(git symbolic-ref --short -q HEAD)
+  if [ "$current_branch" != "$work" ]; then
+    echo "improve-rollback: refusing — HEAD is not on the work branch ($work); currently on ${current_branch:-<detached>}" >&2
+    return 2
   fi
 
   # --- Sensitive-file guard, BEFORE any WIP-commit ---------------------
@@ -371,11 +522,7 @@ cmd_rollback() {
 
 if [ "${1:-}" = "--scan-only" ]; then
   shift
-  if [ $# -gt 0 ]; then
-    echo "improve-rollback: --scan-only takes no further arguments" >&2
-    exit 2
-  fi
-  cmd_scan_only
+  cmd_scan_only "$@"
   exit $?
 fi
 

@@ -25,9 +25,12 @@ and never pushes to or edits the base branch. The only push in a run is
 `git push -u <remote> <work-branch>` in Step 7, exactly once, plain (no force flag).
 
 **Rollback protocol.** Any gate failure at Steps 4–7 restores the repo exactly via
-`~/.claude/hooks/improve-rollback.sh --orig <branch> --work <branch>` — never a hard reset, a
-working-tree clean, or stash juggling. Rollback is branch-delete only; see "Failure path"
-below.
+`~/.claude/hooks/improve-rollback.sh --orig <branch> --work <branch> --base <resolved-base> --record <file>`
+— never a hard reset, a working-tree clean, or stash juggling. Rollback is
+branch-delete only, and it REFUSES (exit 2, no side effects) unless HEAD is on the
+work branch, `--record` confirms the work-branch name, and the work-branch head
+descends from the recorded creation point — so a WIP commit can never land on the
+base branch. See "Failure path" below.
 
 **No artifacts committed into the target repo besides the improvement.** Unlike some
 other skills, nothing is written under the target repo's own `docs/` or similar.
@@ -145,6 +148,22 @@ For each selected candidate, in shortlist order:
 
 ## Step 4 — Apply
 
+**Work-branch invariant.** Before ANY edit, commit, or rollback in Steps 4–7,
+confirm HEAD is on the work branch:
+
+```bash
+[ "$(git symbolic-ref --short HEAD 2>/dev/null)" = "$work" ] || {
+  # A verify command (Step 1/5) runs arbitrary repo shell and may have switched
+  # branches. Never edit/commit off the work branch — restore it first.
+  git checkout -q "$work"
+}
+```
+
+This is defense-in-depth in the prose; `improve-rollback.sh` independently
+REFUSES (exit 2, no side effects) if HEAD is not on `--work` when rollback is
+invoked, so a WIP commit can never land on the base branch even if this check is
+skipped.
+
 Route to the candidate's task file:
 
 - `task == "cleanup"` → `tasks/cleanup.md` (orchestrator edits directly).
@@ -245,13 +264,31 @@ commit count.
 
 ## Step 7 — Push + PR
 
+**Push-time sensitive-file gate (committed history, not just the working tree).**
+The Step-4 scan only saw the working tree at first-commit time; a self-review fix
+commit (Step 6) or a post-gate verify command may have COMMITTED a secret-shaped
+file since. Before pushing, re-scan BOTH the working tree AND the full committed
+diff that will enter the PR:
+
+```bash
+bash ~/.claude/hooks/improve-rollback.sh --scan-only --base <resolved-base>
+```
+
+Exit 3 → a secret-shaped path is in the working tree or anywhere in
+`<resolved-base>...HEAD`; do NOT push. Decline the candidate (rollback), surface
+the paths, and do not open a PR. Exit 2 → the committed scan could not run
+(e.g. `<resolved-base>` does not resolve — a misconfigured `base_branch`); this
+is a run error, NOT a clean result: do NOT push, surface the message, fix the
+base resolution first. Exit 0 → clean, proceed.
+
 ```bash
 git push -u <remote> <work-branch>
 ```
 
 `<remote>` is the remote Step 0's preflight resolved the base from (fallback `origin`) —
 resolved, never hardcoded. This is the first and only push of the branch, run only after
-Step 5/6 are green and any self-review Critical/Major is resolved.
+Step 5/6 are green, any self-review Critical/Major is resolved, and the push-time
+sensitive-file gate above is clean.
 
 Compose the PR internally (the shipped pr-create skill diffs against a literal `main`
 base with no override seam, which breaks on an arbitrary-base repo — the class this

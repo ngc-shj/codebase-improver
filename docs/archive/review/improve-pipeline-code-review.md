@@ -233,3 +233,76 @@ fixed; Round 4 clean. Final suite: 158/158 bats green.
   surfaces prose/CLI-reviewed, post-hoc gates bats-tested.
 - VE4 (real toolchains): verified-local within acknowledged limits — stub variants
   (exit-2, noisy/ANSI, timeout) green.
+
+---
+
+# Code Review: improve-pipeline — Round 5 (user security review + verification)
+Date: 2026-07-14
+
+## Changes from Previous Round
+An independent human security review (post-Round-4) found two live-reproduced
+findings the triangulate Phase-3 rounds missed. Both were confirmed by the
+orchestrator, fixed, and independently re-verified; the re-verification surfaced a
+third adjacent finding, also fixed.
+
+Root-cause note on the miss: the 4-round classifier work exhausted the "input
+DECORATION" axis (how a filename is spelled) but never questioned two ORTHOGONAL
+axes — the guard's INPUT SCOPE (working tree vs committed history) and rollback's
+BRANCH PRECONDITION (is HEAD actually on the work branch). Different axis, different
+class; the review lens has to vary the axis, not just enumerate members of one.
+
+## Findings (all fixed)
+- **USER-F1 [Critical]** rollback WIP-committed to the CHECKED-OUT branch, not
+  necessarily the work branch. A repo verify command (arbitrary shell) can switch
+  branches mid-run; a subsequent gate failure made rollback commit a WIP onto
+  `main`/the base branch and delete only the work branch — violating "never edit the
+  base branch" and "restore exactly". Live-repro'd (main mutated, work destroyed).
+  Fix: `--record` mandatory; `git symbolic-ref --short HEAD` must == `--work`;
+  `created_from` ancestor check; all before any mutation, each refusing with exit 2
+  and no side effects. 4 new refusal bats cases (state-asserting).
+- **USER-F2 [Major]** the sensitive-file scan read only the working tree, so a
+  COMMITTED `.env`/key/`credentials.json` (from a self-review fix commit or a
+  post-gate verify command) was invisible and could be pushed. Live-repro'd. Fix:
+  `_scan_sensitive_committed <base>` over `git diff --name-status -z <base>...HEAD`
+  reusing the one `_is_sensitive_path` classifier; `--scan-only --base` scans both;
+  pipeline Step 7 gates push on it. 5 new bats cases.
+- **SEC-R4-NEW-1 [Major, R44/R42]** (found during re-verification of USER-F2) the
+  committed scan ran `git diff ... 2>/dev/null` without checking git's exit status,
+  so an unresolvable `--base` (reachable via an unverified config `base_branch`
+  override) yielded empty output → "clean" (fail-OPEN), silently disabling the
+  push-time committed-secret gate. Live-repro'd (bad base → exit 0). This is the
+  R42 sibling of surface-check, which fails CLOSED on the same shape. Fix: rev-parse
+  --verify the base + check the diff exit status + fail closed (exit 2 run-error);
+  NUL-safe parsing preserved via a temp file (command substitution cannot hold NUL);
+  pipeline Step 7 treats exit 2 as "do not push". 1 new bats case.
+
+## Prose/hook contract alignment
+Verified: Step 4 work-branch invariant guard; Step 7 `--scan-only --base` with
+exit-3/exit-2/exit-0 handling; Failure-path rollback passes all four now-required
+args (`--record` mandatory); record-file format matches the hook's parser; no other
+rollback invocation omits `--record`.
+
+## Sibling-gap search (R42)
+- HEAD-assumption before a mutation: only improve-rollback.sh chains mutating git
+  ops; no sibling. improve-verify.sh uses symbolic-ref read-only. Closed.
+- working-tree-vs-committed scan: surface-check already scans committed history;
+  the Step-4 scan is intentionally working-tree-only (pre-commit) with Step 7
+  covering the committed side. The one genuine sibling was the fail-open/fail-closed
+  inconsistency (SEC-R4-NEW-1), now reconciled — both committed scanners fail closed.
+
+## Recurring Issue Check (Round 5)
+R31: n/a (no new destructive ops; reset/clean/stash still absent). R42: USER-F2's
+committed scan REUSES the single classifier chokepoint (no new raw anchor); the
+fail-open/closed sibling reconciled. R43: none. R44: SEC-R4-NEW-1 was a textbook
+instance (masked exit status), now fixed to check status and fail closed. RS3:
+n/a.
+
+## Resolution Status (Round 5)
+All 3 findings fixed; none skipped. Suite 158 → 168 green. USER-F1/F2 verified
+sound by an independent adversarial re-review; SEC-R4-NEW-1 fixed and regression-
+tested (bad-base → exit 2, valid-base → exit 3).
+
+## Final termination
+Phase-3 grand total: 24 findings (5 Critical, 11 Major, 8 Minor) across 5 review
+passes (3 triangulate rounds + 1 convergence round + 1 user-review round), plus the
+classifier root-cause redesign. All fixed; final suite 168/168 bats green.

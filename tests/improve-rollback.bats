@@ -55,8 +55,13 @@ make_work_branch() {
   make_repo
   make_work_branch "improve/2026-07-13-green"
   in_repo "echo change >> src/main.txt && git add -A && git commit -q -m 'candidate change'"
+  local record="$BATS_TEST_TMPDIR/run-record"
+  {
+    echo "work=improve/2026-07-13-green"
+    echo "created_from=$(in_repo 'git rev-parse HEAD~1')"
+  } > "$record"
 
-  run_hook --orig trunk --work improve/2026-07-13-green
+  run_hook --orig trunk --work improve/2026-07-13-green --record "$record"
   [ "$status" -eq 0 ]
 
   run_in_repo "git branch --show-current"
@@ -93,11 +98,16 @@ make_work_branch() {
   make_repo
   make_work_branch "improve/2026-07-13-dirty"
   in_repo "echo uncommitted >> src/main.txt"
+  local record="$BATS_TEST_TMPDIR/run-record"
+  {
+    echo "work=improve/2026-07-13-dirty"
+    echo "created_from=$(in_repo 'git rev-parse HEAD')"
+  } > "$record"
 
   run_in_repo "git status --porcelain"
   [ -n "$output" ]
 
-  run_hook --orig trunk --work improve/2026-07-13-dirty
+  run_hook --orig trunk --work improve/2026-07-13-dirty --record "$record"
   [ "$status" -eq 0 ]
 
   # RT8 state assertions: restored exactly.
@@ -180,6 +190,22 @@ make_work_branch() {
   [ "$output" = "trunk" ]
 }
 
+@test "refusal (SEC-R4-CRIT-1): --record omitted entirely exits 2, nothing changed" {
+  make_repo
+  make_work_branch "improve/2026-07-13-norecord"
+
+  run_hook --orig trunk --work improve/2026-07-13-norecord
+  [ "$status" -eq 2 ]
+  [[ "$stderr" == *"--record is required"* ]]
+
+  run_in_repo "git branch --list 'improve/2026-07-13-norecord'"
+  [ -n "$output" ]
+  run_in_repo "git branch --show-current"
+  [ "$output" = "improve/2026-07-13-norecord" ]
+  run_in_repo "git status --porcelain"
+  [ -z "$output" ]
+}
+
 @test "refusal: --record file missing exits 2, nothing changed" {
   make_repo
   make_work_branch "improve/2026-07-13-norec"
@@ -213,6 +239,90 @@ make_work_branch() {
   [ "$output" = "improve/2026-07-13-real" ]
 }
 
+@test "refusal: --record created_from= missing exits 2, nothing changed" {
+  make_repo
+  make_work_branch "improve/2026-07-13-nocreated"
+  local record="$BATS_TEST_TMPDIR/run-record"
+  echo "work=improve/2026-07-13-nocreated" > "$record"
+
+  run_hook --orig trunk --work improve/2026-07-13-nocreated --record "$record"
+  [ "$status" -eq 2 ]
+  [[ "$stderr" == *"created_from="*"missing or not a valid commit"* ]]
+
+  run_in_repo "git branch --list 'improve/2026-07-13-nocreated'"
+  [ -n "$output" ]
+  run_in_repo "git branch --show-current"
+  [ "$output" = "improve/2026-07-13-nocreated" ]
+}
+
+@test "refusal (SEC-R4-CRIT-1): created_from not an ancestor of work HEAD (rewritten history) exits 2" {
+  make_repo
+  # An unrelated commit on a throwaway branch off trunk: it exists (so the
+  # "valid commit" check passes) but is NOT an ancestor of the work branch
+  # created below — simulating a rewritten/foreign work-branch history that
+  # merely happens to share the recorded branch name.
+  make_work_branch "improve/2026-07-13-unrelated"
+  in_repo "echo unrelated-branch-content >> src/main.txt && git add -A && git commit -q -m 'unrelated commit'"
+  local foreign_sha
+  foreign_sha=$(in_repo 'git rev-parse HEAD')
+  in_repo "git checkout -q trunk"
+
+  make_work_branch "improve/2026-07-13-rewrite"
+  local record="$BATS_TEST_TMPDIR/run-record"
+  {
+    echo "work=improve/2026-07-13-rewrite"
+    echo "created_from=$foreign_sha"
+  } > "$record"
+
+  run_hook --orig trunk --work improve/2026-07-13-rewrite --record "$record"
+  [ "$status" -eq 2 ]
+  [[ "$stderr" == *"does not descend from recorded created_from"* ]]
+
+  run_in_repo "git branch --list 'improve/2026-07-13-rewrite'"
+  [ -n "$output" ]
+  run_in_repo "git branch --show-current"
+  [ "$output" = "improve/2026-07-13-rewrite" ]
+}
+
+# ============================================================
+# HEAD-not-on-work refusal (SEC-R4-CRIT-1) — the core Finding-1 fix:
+# a repo verify command run mid-pipeline can switch branches; rollback must
+# refuse rather than WIP-committing onto whatever is currently checked out.
+# ============================================================
+
+@test "refusal (SEC-R4-CRIT-1): HEAD on orig (not work) exits 2; orig UNCHANGED, work branch untouched" {
+  make_repo
+  make_work_branch "improve/2026-07-13-headdrift"
+  local record="$BATS_TEST_TMPDIR/run-record"
+  {
+    echo "work=improve/2026-07-13-headdrift"
+    echo "created_from=$(in_repo 'git rev-parse HEAD')"
+  } > "$record"
+  # Simulate a repo verify command switching HEAD back to the base branch
+  # mid-run, and leave the work tree dirty as an arbitrary side effect would.
+  in_repo "git checkout -q trunk"
+  in_repo "echo unrelated-dirty-change >> README.md"
+  local trunk_head_before
+  trunk_head_before=$(in_repo 'git rev-parse trunk')
+
+  run_hook --orig trunk --work improve/2026-07-13-headdrift --record "$record"
+  [ "$status" -eq 2 ]
+  [[ "$stderr" == *"HEAD is not on the work branch"* ]]
+
+  # Core assertion: trunk's history is UNCHANGED — no WIP commit landed here.
+  [ "$(in_repo 'git rev-parse trunk')" = "$trunk_head_before" ]
+  # Work branch still exists, untouched.
+  run_in_repo "git branch --list 'improve/2026-07-13-headdrift'"
+  [ -n "$output" ]
+  # The dirty change made on trunk is still uncommitted (nothing was
+  # committed anywhere by rollback).
+  run_in_repo "git status --porcelain"
+  [ -n "$output" ]
+  [[ "$output" == *"README.md"* ]]
+  run_in_repo "git log --format=%s -n 1 trunk"
+  [[ "$output" != *"wip: discarded by improve-rollback"* ]]
+}
+
 # ============================================================
 # sensitive-file guard (SEC-R2-F2) — abort BEFORE any WIP-commit
 # ============================================================
@@ -220,13 +330,18 @@ make_work_branch() {
 @test "sensitive guard: planted .env aborts with exit 3 — no commit, no branch switch, path (not content) on stderr, tree left dirty" {
   make_repo
   make_work_branch "improve/2026-07-13-secret"
+  local record="$BATS_TEST_TMPDIR/run-record"
+  {
+    echo "work=improve/2026-07-13-secret"
+    echo "created_from=$(in_repo 'git rev-parse HEAD')"
+  } > "$record"
   local secret_content="SECRET_TOKEN=hunter2-known-content-marker"
   in_repo "printf '%s\n' '$secret_content' > .env"
   in_repo "echo 'EXAMPLE_ONLY=placeholder' > .env.example"
   local head_before
   head_before=$(in_repo 'git rev-parse HEAD')
 
-  run_hook --orig trunk --work improve/2026-07-13-secret
+  run_hook --orig trunk --work improve/2026-07-13-secret --record "$record"
   # Distinct exit code (3), not the generic refusal (2).
   [ "$status" -eq 3 ]
 
@@ -256,9 +371,14 @@ make_work_branch() {
 @test "sensitive guard control: .env.example alone does NOT trip the guard — rollback proceeds" {
   make_repo
   make_work_branch "improve/2026-07-13-example"
+  local record="$BATS_TEST_TMPDIR/run-record"
+  {
+    echo "work=improve/2026-07-13-example"
+    echo "created_from=$(in_repo 'git rev-parse HEAD')"
+  } > "$record"
   in_repo "echo 'EXAMPLE_ONLY=placeholder' > .env.example"
 
-  run_hook --orig trunk --work improve/2026-07-13-example
+  run_hook --orig trunk --work improve/2026-07-13-example --record "$record"
   [ "$status" -eq 0 ]
 
   run_in_repo "git branch --show-current"
@@ -272,9 +392,14 @@ make_work_branch() {
 @test "sensitive guard: other secret-shaped basenames (*.pem, id_rsa, credentials.json) are flagged" {
   make_repo
   make_work_branch "improve/2026-07-13-multi"
+  local record="$BATS_TEST_TMPDIR/run-record"
+  {
+    echo "work=improve/2026-07-13-multi"
+    echo "created_from=$(in_repo 'git rev-parse HEAD')"
+  } > "$record"
   in_repo "echo x > server.pem && echo x > id_rsa && echo x > credentials.json"
 
-  run_hook --orig trunk --work improve/2026-07-13-multi
+  run_hook --orig trunk --work improve/2026-07-13-multi --record "$record"
   [ "$status" -eq 3 ]
   [[ "$stderr" == *"server.pem"* ]]
   [[ "$stderr" == *"id_rsa"* ]]
@@ -296,9 +421,14 @@ make_work_branch() {
   make_repo
   make_work_branch "improve/2026-07-13-backslash"
   in_repo "mkdir -p 'weird\\dir' && echo placeholder > 'weird\\dir/.gitkeep' && git add -A && git commit -q -m 'add weird dir'"
+  local record="$BATS_TEST_TMPDIR/run-record"
+  {
+    echo "work=improve/2026-07-13-backslash"
+    echo "created_from=$(in_repo 'git rev-parse HEAD')"
+  } > "$record"
   in_repo "echo x > 'weird\\dir/server.pem'"
 
-  run_hook --orig trunk --work improve/2026-07-13-backslash
+  run_hook --orig trunk --work improve/2026-07-13-backslash --record "$record"
   [ "$status" -eq 3 ]
   [[ "$stderr" == *"server.pem"* ]]
 
@@ -311,9 +441,14 @@ make_work_branch() {
 @test "sensitive guard: staged rename to .env trips the guard (new-path record)" {
   make_repo
   make_work_branch "improve/2026-07-13-rename"
+  local record="$BATS_TEST_TMPDIR/run-record"
+  {
+    echo "work=improve/2026-07-13-rename"
+    echo "created_from=$(in_repo 'git rev-parse HEAD')"
+  } > "$record"
   in_repo "git mv src/main.txt .env"
 
-  run_hook --orig trunk --work improve/2026-07-13-rename
+  run_hook --orig trunk --work improve/2026-07-13-rename --record "$record"
   [ "$status" -eq 3 ]
   [[ "$stderr" == *".env"* ]]
 
@@ -354,6 +489,82 @@ make_work_branch() {
   make_repo
   run_hook --scan-only extra-arg
   [ "$status" -eq 2 ]
+}
+
+# ============================================================
+# SEC-R4-MAJOR-1: --scan-only --base <ref> also scans the COMMITTED diff.
+# A `.env`/`*.pem`/`credentials.json` committed on the work branch (by a
+# self-review fix commit, or by an arbitrary repo verify/post-gate command)
+# is invisible to a working-tree-only scan; the pipeline must gate the
+# COMMITTED diff too before push (Step 7).
+# ============================================================
+
+@test "SEC-R4-MAJOR-1: committed .env vs base exits 3 via --scan-only --base, names .env" {
+  make_repo
+  make_work_branch "improve/2026-07-13-committed-env"
+  in_repo "printf 'SECRET=x\n' > .env && git add -A && git commit -q -m 'oops committed secret'"
+
+  # Working-tree is clean (the secret is committed, not dirty) — proves the
+  # hit comes from the committed-diff scan, not the porcelain scan.
+  run_in_repo "git status --porcelain"
+  [ -z "$output" ]
+
+  run_hook --scan-only --base trunk
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *".env"* ]]
+
+  # Repo untouched: still on the work branch, no new commits made.
+  run_in_repo "git branch --show-current"
+  [ "$output" = "improve/2026-07-13-committed-env" ]
+}
+
+@test "SEC-R4-MAJOR-1: committed server.pem via rename vs base is caught by --scan-only --base" {
+  make_repo
+  make_work_branch "improve/2026-07-13-committed-rename"
+  in_repo "git mv src/main.txt server.pem && git commit -q -m 'renamed to a pem'"
+
+  run_hook --scan-only --base trunk
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"server.pem"* ]]
+}
+
+@test "SEC-R4-MAJOR-1: clean committed history and clean tree exits 0 via --scan-only --base" {
+  make_repo
+  make_work_branch "improve/2026-07-13-committed-clean"
+  in_repo "echo change >> src/main.txt && git add -A && git commit -q -m 'ordinary change'"
+
+  run_hook --scan-only --base trunk
+  [ "$status" -eq 0 ]
+  [ -z "$stderr" ]
+}
+
+@test "SEC-R4-MAJOR-1: working-tree-only mode (no --base) does NOT flag a committed secret (documented backward-compatible behavior)" {
+  make_repo
+  make_work_branch "improve/2026-07-13-committed-notflagged"
+  in_repo "printf 'SECRET=x\n' > .env && git add -A && git commit -q -m 'oops committed secret'"
+
+  # Without --base, --scan-only is working-tree-only; the pipeline itself is
+  # responsible for passing --base at push time (Step 7). This is NOT a
+  # bypass — cmd_rollback's own pre-WIP guard still scans the working tree
+  # directly at rollback time, and Step 4's mid-run --scan-only call (no
+  # --base) is unaffected since it runs before any commit exists.
+  run_hook --scan-only
+  [ "$status" -eq 0 ]
+  [ -z "$stderr" ]
+}
+
+@test "SEC-R4-MAJOR-1: a sensitive file committed earlier then deleted by HEAD is NOT flagged (net absent from base...HEAD diff)" {
+  make_repo
+  make_work_branch "improve/2026-07-13-committed-then-removed"
+  in_repo "printf 'SECRET=x\n' > .env && git add -A && git commit -q -m 'add secret'"
+  # Removing it is the desired cleanup outcome — a net deletion in the
+  # base...HEAD diff must not be punished by the guard that exists to
+  # encourage exactly this kind of fix.
+  in_repo "git rm -q .env && git commit -q -m 'remove secret'"
+
+  run_hook --scan-only --base trunk
+  [ "$status" -eq 0 ]
+  [ -z "$stderr" ]
 }
 
 # ============================================================
@@ -720,4 +931,26 @@ make_work_branch() {
   run_hook --scan-only
   [ "$status" -eq 0 ]
   [ -z "$stderr" ]
+}
+
+@test "SEC-R4-NEW-1: committed secret + unresolvable --base fails CLOSED (exit 2, not 0)" {
+  make_repo
+  make_work_branch "improve/2026-07-14-badbase"
+  in_repo "printf 'KEY\n' > server.pem && git add -A && git commit -q -m 'committed secret'"
+
+  # working tree clean — the only way to catch the secret is the committed scan
+  run_in_repo "git status --porcelain"
+  [ -z "$output" ]
+
+  # A bad base ref must NOT read as clean (exit 0) — that would let the
+  # committed secret past the push-time gate. Fail closed: exit 2 run-error.
+  run_hook --scan-only --base no_such_ref_xyz
+  [ "$status" -eq 2 ]
+  [[ "$stderr" == *"does not resolve"* ]]
+
+  # And a VALID base still catches it (guards against a fix that fails closed
+  # on everything).
+  run_hook --scan-only --base trunk
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"server.pem"* ]]
 }
