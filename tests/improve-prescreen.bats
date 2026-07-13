@@ -518,6 +518,86 @@ git add -A && git commit -q -m 'add test helper'"
 }
 
 # ============================================================
+# SEC-F3: unquoted command substitution word-split repo-controlled paths
+# ============================================================
+#
+# The file list fed to `git diff -- <paths>` was previously built via an
+# unquoted `$(...)`, so word-splitting/globbing dropped or mangled any
+# repo-controlled path containing a space, silently excluding it from the
+# diff and letting a removed export slip past undetected. RED-proof
+# (against the unfixed unquoted form, reproduced on a scratchpad copy): a
+# repo removing `export function foo` from a file under a directory named
+# "space dir" exits 0 (should be 1), while an identical no-space control
+# correctly exits 1.
+
+@test "SEC-F3: a removed export in a path containing a space is still caught (exit 1)" {
+  make_repo
+  in_repo "mkdir -p 'space dir' && cat > 'space dir/a.js' <<'JSEOF'
+export function foo() { return 1; }
+JSEOF
+git add -A && git commit -q -m 'add foo in spaced dir'"
+  in_repo "git checkout -q -b work"
+  in_repo "printf '' > 'space dir/a.js' && git add -A && git commit -q -m 'remove foo'"
+
+  run_surface_check --base trunk
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"foo"* ]]
+}
+
+@test "SEC-F3 control: identical removal in a no-space path also exits 1" {
+  make_repo
+  in_repo "mkdir -p nospacedir && cat > nospacedir/a.js <<'JSEOF'
+export function foo() { return 1; }
+JSEOF
+git add -A && git commit -q -m 'add foo in plain dir'"
+  in_repo "git checkout -q -b work"
+  in_repo "printf '' > nospacedir/a.js && git add -A && git commit -q -m 'remove foo'"
+
+  run_surface_check --base trunk
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"foo"* ]]
+}
+
+# ============================================================
+# TEST-F1: --base-omitted fallback range resolution (previously uncovered)
+# ============================================================
+# When --base is not given, cmd_surface_check falls back to `@{u}...HEAD`
+# if an upstream tracking branch is configured, else `HEAD~1...HEAD`. Both
+# branches of this fallback had zero prior coverage.
+
+@test "TEST-F1: --base omitted with an upstream configured uses @{u}...HEAD" {
+  make_repo
+  # make_repo already wires a bare "remote" as origin with origin/HEAD at
+  # trunk; explicitly set trunk's upstream tracking branch to exercise the
+  # `@{u}` resolution path.
+  in_repo "git branch --set-upstream-to=origin/trunk trunk"
+  in_repo "cat > a.js <<'JSEOF'
+export function foo() { return 1; }
+JSEOF
+git add -A && git commit -q -m 'add foo' && git push -q origin trunk"
+  in_repo "printf '' > a.js && git add -A && git commit -q -m 'remove foo, not pushed'"
+
+  run_surface_check
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"foo"* ]]
+}
+
+@test "TEST-F1: --base omitted with no upstream falls back to HEAD~1...HEAD" {
+  make_repo --no-resolvable-base
+  in_repo "cat > a.js <<'JSEOF'
+export function foo() { return 1; }
+JSEOF
+git add -A && git commit -q -m 'add foo'"
+  run_in_repo "git rev-parse -q --verify '@{u}'"
+  [ "$status" -ne 0 ]
+  in_repo "printf '' > a.js && git add -A && git commit -q -m 'remove foo'"
+
+  run_surface_check
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"foo"* ]]
+}
+
+# ============================================================
 # usage / dispatch
 # ============================================================
 

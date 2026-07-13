@@ -60,6 +60,10 @@
 # dirty on the work branch. (SEC-R3-MINOR-1: the old ' -> ' substring
 # heuristic for renames is gone — renames are now detected from the
 # porcelain status letter and their old-path record is scanned directly.)
+# (SEC-F1: basename is called with `--` so a leading-dash basename is never
+# misread as an option. SEC-F2: a path containing a raw embedded newline —
+# legal under -z, unescaped by git — fails closed as sensitive regardless of
+# basename match, since no legitimate cleanup candidate has one.)
 #
 # Main path: if the work branch's tree is dirty, `git add -A && git commit`
 # a WIP commit on the work branch; then `git checkout <orig>`; then
@@ -89,7 +93,11 @@ EOF
 # credentials.json.
 _is_sensitive_path() {
   local base
-  base=$(basename "$1")
+  # `--` stops option parsing: a basename that itself starts with '-'
+  # (e.g. a root-relative "-id_rsa.pem") would otherwise be misread by GNU
+  # basename as an option, leaving $base empty and silently bypassing every
+  # case pattern below (SEC-F1).
+  base=$(basename -- "$1")
   local lower
   lower=$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]')
 
@@ -100,6 +108,21 @@ _is_sensitive_path() {
     *.key) return 0 ;;
     id_rsa*) return 0 ;;
     credentials.json) return 0 ;;
+  esac
+  return 1
+}
+
+# A raw newline byte embedded in a path (legal on Linux filesystems) is NOT
+# escaped by `git status --porcelain -z` — only the NUL record terminator
+# delimits entries. The basename-glob match in _is_sensitive_path is anchored
+# to the whole string, so a crafted path like "safe.txt<NL>id_rsa" starts
+# with "safe.txt" and matches no pattern, silently bypassing the guard
+# (SEC-F2). No legitimate cleanup candidate has a newline in its name, so
+# the safe default is to fail closed: flag any such path as sensitive
+# without attempting to parse it further.
+_has_embedded_newline() {
+  case "$1" in
+    *$'\n'*) return 0 ;;
   esac
   return 1
 }
@@ -124,14 +147,14 @@ _scan_sensitive() {
     [ -n "$record" ] || continue
     status_code="${record:0:2}"
     path="${record:3}"
-    if _is_sensitive_path "$path"; then
+    if _has_embedded_newline "$path" || _is_sensitive_path "$path"; then
       hits="${hits}${path}"$'\n'
     fi
     case "$status_code" in
       R*|*R|C*|*C)
         # Old-path record: no status prefix, just the bare path.
         if IFS= read -r -d '' path; then
-          if _is_sensitive_path "$path"; then
+          if _has_embedded_newline "$path" || _is_sensitive_path "$path"; then
             hits="${hits}${path}"$'\n'
           fi
         fi

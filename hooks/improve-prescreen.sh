@@ -852,8 +852,20 @@ cmd_surface_check() {
 
   local removed_syms='' added_syms=''
   if [ -n "$non_test_files" ]; then
-    local diff_lines
-    diff_lines=$(git diff "$range" -- $(printf '%s\n' "$non_test_files" | sed '/^$/d') 2>/dev/null) || diff_lines=""
+    # Read into an array and pass each path quoted (SEC-F3): the previous
+    # unquoted `$(...)` word-split/globbed the file list, so any
+    # repo-controlled path containing a space (or a glob metacharacter) was
+    # silently dropped or mangled, letting a removed export in that file
+    # slip past the diff entirely.
+    local -a _files=()
+    while IFS= read -r f; do
+      [ -n "$f" ] && _files+=("$f")
+    done <<<"$non_test_files"
+
+    local diff_lines=""
+    if [ "${#_files[@]}" -gt 0 ]; then
+      diff_lines=$(git diff "$range" -- "${_files[@]}" 2>/dev/null) || diff_lines=""
+    fi
 
     local removed_lines added_lines
     removed_lines=$(printf '%s\n' "$diff_lines" | grep -E '^-' | grep -vE '^---' || true)

@@ -357,6 +357,108 @@ make_work_branch() {
 }
 
 # ============================================================
+# TEST-F2: cmd_scan_only outside a git work tree (previously uncovered)
+# ============================================================
+
+@test "TEST-F2: --scan-only outside a git work tree exits 2 with the expected stderr text" {
+  local not_a_repo="$BATS_TEST_TMPDIR/not-a-repo"
+  mkdir -p "$not_a_repo"
+
+  run --separate-stderr bash -c "cd '$not_a_repo' && bash '$HOOK' --scan-only"
+  [ "$status" -eq 2 ]
+  [[ "$stderr" == *"not inside a git work tree"* ]]
+}
+
+# ============================================================
+# SEC-F1: basename option-parsing bypass on leading-dash paths
+# ============================================================
+#
+# `basename "$1"` (no `--`) misreads an argument that itself starts with
+# '-' as an option; GNU basename then errors and $base is empty, so
+# _is_sensitive_path's case statement matches nothing and the guard
+# silently passes. `basename -- "$1"` fixes it. RED-proof (against the
+# unfixed `basename "$1"` form, reproduced on a scratchpad copy outside
+# this suite): `bash improve-rollback.sh --scan-only` in a repo with a
+# root-level `-id_rsa.pem` exits 0 and prints nothing, instead of 3.
+
+@test "SEC-F1: --scan-only flags a root-level leading-dash id_rsa file (exit 3, path on stderr)" {
+  make_repo
+  in_repo "printf 'fakekey\n' > ./-id_rsa.pem"
+
+  run_hook --scan-only
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"id_rsa.pem"* ]]
+
+  run_in_repo "git status --porcelain"
+  [ -n "$output" ]
+}
+
+@test "SEC-F1 control: a leading-dash secret nested under a directory is flagged (dir/-secret.key)" {
+  # Unlike the root-level case, "dir/-secret.key" never hits GNU basename's
+  # option-parsing path (the argument itself does not start with '-'), so
+  # this case already passed pre-fix. Kept as a regression control proving
+  # the -- addition doesn't change this already-correct behavior.
+  make_repo
+  in_repo "mkdir -p dir && echo placeholder > dir/.gitkeep && git add -A && git commit -q -m 'add dir'"
+  in_repo "printf 'fakekey\n' > 'dir/-secret.key'"
+
+  run_hook --scan-only
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"secret.key"* ]]
+}
+
+@test "SEC-F1: --scan-only still exits 0 on a literal '--' filename with no sensitive shape" {
+  # basename -- "--" is the documented edge case the -- fix must not break:
+  # a real filename that is literally "--" is a legitimate (if unusual)
+  # non-sensitive path and must not trip the guard nor error out.
+  make_repo
+  in_repo "printf 'not secret\n' > ./--"
+
+  run_hook --scan-only
+  [ "$status" -eq 0 ]
+  [ -z "$stderr" ]
+}
+
+# ============================================================
+# SEC-F2: embedded-newline path bypass under porcelain -z
+# ============================================================
+#
+# `git status --porcelain -z` does not escape a literal newline byte inside
+# a path — only the NUL record terminator delimits entries. The
+# case-pattern match in _is_sensitive_path is anchored to the whole
+# basename string, so "safe.txt<NL>id_rsa" starts with "safe.txt" and
+# matches nothing, silently bypassing the guard. Fail-closed fix: any
+# porcelain path containing a raw newline is flagged unconditionally.
+# RED-proof (against the unfixed code, reproduced on a scratchpad copy):
+# `bash improve-rollback.sh --scan-only` against a working tree containing
+# a file named "safe<NL>id_rsa" exits 0, instead of 3.
+
+@test "SEC-F2: --scan-only flags a path with an embedded newline ending in id_rsa (exit 3)" {
+  make_repo
+  # Build the newline-named file directly (avoids quoting issues with a
+  # literal newline inside the bats snippet passed through in_repo/eval).
+  local newline_name
+  newline_name=$(printf 'safe\nid_rsa')
+  touch "$REPO/$newline_name" || skip "filesystem/git rejected an embedded-newline filename"
+
+  run_in_repo "git status --porcelain -z | tr '\\0' '|' | grep -q 'id_rsa'"
+  [ "$status" -eq 0 ] || skip "git did not report the embedded-newline path as expected"
+
+  run_hook --scan-only
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"id_rsa"* ]]
+}
+
+@test "SEC-F2 control: a normal path ending in id_rsa (no newline) is still flagged the ordinary way" {
+  make_repo
+  in_repo "printf 'fakekey\n' > id_rsa"
+
+  run_hook --scan-only
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"id_rsa"* ]]
+}
+
+# ============================================================
 # usage
 # ============================================================
 
