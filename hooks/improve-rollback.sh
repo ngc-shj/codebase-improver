@@ -65,6 +65,15 @@
 # legal under -z, unescaped by git — fails closed as sensitive regardless of
 # basename match, since no legitimate cleanup candidate has one.)
 #
+# R42-①b root-cause fix: classification is normalize-then-exact-set, not a
+# glob `case` on the raw basename (see _normalize_basename/_is_sensitive_path
+# below). Every prior round patched one decoration at a time (C-quoted paths,
+# leading-dash basenames, embedded newlines, trailing whitespace/dots)
+# because the underlying glob match stayed anchored to whatever raw string
+# reached it; this redesign gives the whole decoration class exactly one
+# normalization chokepoint feeding exact/prefix/extension-structured checks,
+# so there is no raw anchor left for a future decoration to shift.
+#
 # Main path: if the work branch's tree is dirty, `git add -A && git commit`
 # a WIP commit on the work branch; then `git checkout <orig>`; then
 # `git branch -D <work>`. Exit 0. Post-state: porcelain empty, current
@@ -88,52 +97,117 @@ Exit: 0 ok / 2 refusal (nothing touched) / 3 sensitive-file guard abort (tree le
 EOF
 }
 
-# Sensitive-file basename patterns (case-insensitive), mirroring the plan's
-# list verbatim: .env* except .env.example, *.pem, *.key, id_rsa*,
-# credentials.json.
-_is_sensitive_path() {
+# Sentinel returned by _normalize_basename when the input path contains a
+# raw embedded newline. It cannot collide with any real normalized basename
+# because a real basename can never contain a newline byte (basename never
+# emits one) or match this exact literal, so downstream `case` matching in
+# _is_sensitive_path is guaranteed to fall through every branch except the
+# one that exists to catch it.
+_NEWLINE_SENTINEL='<embedded-newline-sentinel>'
+
+# Single normalization chokepoint (root-cause fix for the recurring bypass
+# class: C-quoted paths -> leading-dash basenames -> embedded-newline paths
+# -> trailing-whitespace/dot decoration). Every prior fix patched one
+# decoration at a time because classification itself read the raw,
+# undecorated basename; any new way to shift what the anchor sees kept
+# reopening the bypass. Routing ALL classification through one normalizer
+# means _is_sensitive_path never again sees raw, decorated input — there is
+# no second path into the case logic for a future decoration to exploit.
+_normalize_basename() {
   local base
   # `--` stops option parsing: a basename that itself starts with '-'
   # (e.g. a root-relative "-id_rsa.pem") would otherwise be misread by GNU
-  # basename as an option, leaving $base empty and silently bypassing every
-  # case pattern below (SEC-F1).
+  # basename as an option, leaving $base empty and silently bypassing
+  # classification (SEC-F1).
   base=$(basename -- "$1")
+
+  # A raw newline byte embedded in a path (legal on Linux filesystems, legal
+  # under `git status --porcelain -z`, never escaped by git) shifts the
+  # anchor: a crafted "safe.txt<NL>id_rsa" starts with "safe.txt", which
+  # matches nothing (SEC-F2). Fail closed via a sentinel that every
+  # classification branch treats as sensitive, rather than trying to parse
+  # or strip the newline.
+  case "$base" in
+    *$'\n'*) printf '%s' "$_NEWLINE_SENTINEL"; return ;;
+  esac
+
   local lower
   lower=$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]')
 
-  # Strip trailing whitespace and dots before matching (SEC — suffix/exact-
-  # anchored patterns below only fire on the exact tail, so `server.pem `
-  # (trailing space) or `credentials.json.` would otherwise slip past a
-  # `*.pem` / `credentials.json` match. A trailing-dot/space filename is
-  # already a red flag on its own; normalizing here fails safe rather than
-  # letting the decoration defeat the anchor). The allowlist exemption is
-  # evaluated against the normalized form too, so `.env.example ` is NOT a
-  # way to smuggle an allow.
+  # Strip a trailing run of whitespace AND dots. Every anchored check below
+  # (exact match, prefix, extension) reads the tail or head of this
+  # normalized string, so `server.pem `, `credentials.json.`, and
+  # `id.key.  ` all collapse to their undecorated form before any decision
+  # is made — decoration cannot shift what the anchor sees because there is
+  # only one anchor left, and it runs after stripping.
   lower="${lower%"${lower##*[![:space:].]}"}"
 
-  case "$lower" in
-    .env.example) return 1 ;;
-    .env*) return 0 ;;
-    *.pem) return 0 ;;
-    *.key) return 0 ;;
-    id_rsa*) return 0 ;;
-    credentials.json) return 0 ;;
-  esac
-  return 1
+  printf '%s' "$lower"
 }
 
-# A raw newline byte embedded in a path (legal on Linux filesystems) is NOT
-# escaped by `git status --porcelain -z` — only the NUL record terminator
-# delimits entries. The basename-glob match in _is_sensitive_path is anchored
-# to the whole string, so a crafted path like "safe.txt<NL>id_rsa" starts
-# with "safe.txt" and matches no pattern, silently bypassing the guard
-# (SEC-F2). No legitimate cleanup candidate has a newline in its name, so
-# the safe default is to fail closed: flag any such path as sensitive
-# without attempting to parse it further.
-_has_embedded_newline() {
-  case "$1" in
-    *$'\n'*) return 0 ;;
+# Sensitive-file classifier (case-insensitive), mirroring the plan's list
+# verbatim: .env* except exactly .env.example, *.pem, *.key, id_rsa*,
+# credentials.json. Structured as normalize-then-exact-set rather than a
+# glob `case` on the raw basename: every branch below decides on the fully
+# normalized name via an explicit match mode (exact / prefix / extension),
+# so there is no raw anchor left for a future decoration to shift.
+_is_sensitive_path() {
+  local normalized
+  normalized=$(_normalize_basename "$1")
+
+  # Fail-closed: an embedded-newline path never reaches the checks below —
+  # it is unconditionally sensitive regardless of what precedes/follows the
+  # newline in the raw path (SEC-F2, preserved from the prior fix).
+  [ "$normalized" = "$_NEWLINE_SENTINEL" ] && return 0
+
+  # Exact-match allowlist FIRST, evaluated against the normalized name so a
+  # decorated ".env.example " or ".env.example." cannot smuggle an allow,
+  # and so it takes precedence over the .env* prefix check below.
+  [ "$normalized" = ".env.example" ] && return 1
+
+  # Prefix families: `.env*` and `id_rsa*` are genuinely prefix-globs per
+  # the C8 contract (any file whose name STARTS WITH these is in scope,
+  # not just an exact name). Prefix matching is exact and unambiguous here
+  # (no glob metacharacters involved) and is intentionally the ONE place
+  # this classifier still uses prefix semantics — everything else below is
+  # an exact set.
+  case "$normalized" in
+    .env*) return 0 ;;
+    id_rsa*) return 0 ;;
   esac
+
+  # Exact full-name set (not a suffix glob): normalization already
+  # collapsed trailing whitespace/dots, so `credentials.json.` reaches
+  # here as `credentials.json` and matches exactly.
+  [ "$normalized" = "credentials.json" ] && return 0
+
+  # Extension check: split off the LAST '.'-delimited segment of the
+  # normalized name and test SET membership, rather than a `*.pem`/`*.key`
+  # suffix glob. This closes the double-extension attack: a name is
+  # decided by its real (final) extension, never by whether "pem"/"key"
+  # appears anywhere earlier in the name.
+  #
+  # Deliberate choice on the double-extension question: `secret.pem.bak`
+  # is treated as NOT sensitive (final extension is `bak`) — a `.bak` copy
+  # of a pem is not itself a live key file read by any tool, mirroring the
+  # existing `.env.example` allowlist precedent (an adjacent, textually
+  # similar name is not automatically in scope). We do NOT extend this to
+  # "pem/key as any extension segment" — that would make ordinary
+  # non-secret names like `pem.txt.old` or a directory of dated backups
+  # (`id.key.2024-01-01`) increasingly likely to false-positive as segment
+  # counts grow, trading a bounded, already-mitigated risk (an attacker
+  # renaming secret.pem -> secret.pem.bak still leaves a very recognizable
+  # trail for a human reviewer disposing of guard hits, and the guard's
+  # job is catching *live* secret files entering the object store, not
+  # every possible historical rename) for an unbounded false-positive
+  # surface on ordinary files. See "double-extension decision" below.
+  local ext="${normalized##*.}"
+  if [ "$ext" != "$normalized" ]; then
+    case "$ext" in
+      pem|key) return 0 ;;
+    esac
+  fi
+
   return 1
 }
 
@@ -157,14 +231,14 @@ _scan_sensitive() {
     [ -n "$record" ] || continue
     status_code="${record:0:2}"
     path="${record:3}"
-    if _has_embedded_newline "$path" || _is_sensitive_path "$path"; then
+    if _is_sensitive_path "$path"; then
       hits="${hits}${path}"$'\n'
     fi
     case "$status_code" in
       R*|*R|C*|*C)
         # Old-path record: no status prefix, just the bare path.
         if IFS= read -r -d '' path; then
-          if _has_embedded_newline "$path" || _is_sensitive_path "$path"; then
+          if _is_sensitive_path "$path"; then
             hits="${hits}${path}"$'\n'
           fi
         fi

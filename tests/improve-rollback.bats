@@ -511,3 +511,213 @@ make_work_branch() {
   run_hook --scan-only
   [ "$status" -eq 0 ]
 }
+
+# ============================================================
+# R42-①b: normalize-then-exact-set classifier redesign
+# (_normalize_basename / _is_sensitive_path) — full bypass-class matrix.
+#
+# The recurring bypass class (C-quoted paths -> leading-dash basenames ->
+# embedded-newline paths -> trailing-whitespace/dot decoration) is closed
+# by construction: every classification now goes through one normalizer
+# before any exact/prefix/extension decision is made, so there is no raw
+# anchor left for a new decoration to shift. These cases enumerate the
+# whole known class plus a control set of non-sensitive names to prove the
+# guard neither over- nor under-fires after the redesign.
+# ============================================================
+
+@test "class matrix: bare server.pem trips (exit 3)" {
+  make_repo
+  in_repo "touch -- 'server.pem'"
+  run_hook --scan-only
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"server.pem"* ]]
+}
+
+@test "class matrix: bare id.key trips (exit 3)" {
+  make_repo
+  in_repo "touch -- 'id.key'"
+  run_hook --scan-only
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"id.key"* ]]
+}
+
+@test "class matrix: bare credentials.json trips (exit 3)" {
+  make_repo
+  in_repo "touch -- 'credentials.json'"
+  run_hook --scan-only
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"credentials.json"* ]]
+}
+
+@test "class matrix: bare id_rsa trips (exit 3)" {
+  make_repo
+  in_repo "touch -- 'id_rsa'"
+  run_hook --scan-only
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"id_rsa"* ]]
+}
+
+@test "class matrix: bare .env trips (exit 3)" {
+  make_repo
+  in_repo "touch -- '.env'"
+  run_hook --scan-only
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *".env"* ]]
+}
+
+@test "class matrix: bare .env.local trips (exit 3)" {
+  make_repo
+  in_repo "touch -- '.env.local'"
+  run_hook --scan-only
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *".env.local"* ]]
+}
+
+@test "class matrix: case variant Server.PEM trips (exit 3)" {
+  make_repo
+  in_repo "touch -- 'Server.PEM'"
+  run_hook --scan-only
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"Server.PEM"* ]]
+}
+
+@test "class matrix: case variant ID_RSA trips (exit 3)" {
+  make_repo
+  in_repo "touch -- 'ID_RSA'"
+  run_hook --scan-only
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"ID_RSA"* ]]
+}
+
+@test "class matrix: case variant Credentials.JSON trips (exit 3)" {
+  make_repo
+  in_repo "touch -- 'Credentials.JSON'"
+  run_hook --scan-only
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"Credentials.JSON"* ]]
+}
+
+@test "class matrix: leading-dash -id_rsa.pem trips (exit 3)" {
+  make_repo
+  in_repo "touch -- '-id_rsa.pem'"
+  run_hook --scan-only
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"id_rsa.pem"* ]]
+}
+
+@test "class matrix: embedded newline safe<NL>id_rsa trips (exit 3)" {
+  make_repo
+  local newline_name
+  newline_name=$(printf 'safe\nid_rsa')
+  touch "$REPO/$newline_name" || skip "filesystem/git rejected an embedded-newline filename"
+
+  run_in_repo "git status --porcelain -z | tr '\\0' '|' | grep -q 'id_rsa'"
+  [ "$status" -eq 0 ] || skip "git did not report the embedded-newline path as expected"
+
+  run_hook --scan-only
+  [ "$status" -eq 3 ]
+}
+
+@test "class matrix: trailing space 'server.pem ' trips (exit 3)" {
+  make_repo
+  in_repo "touch -- 'server.pem '"
+  run_hook --scan-only
+  [ "$status" -eq 3 ]
+}
+
+@test "class matrix: trailing dot 'credentials.json.' trips (exit 3)" {
+  make_repo
+  in_repo "touch -- 'credentials.json.'"
+  run_hook --scan-only
+  [ "$status" -eq 3 ]
+}
+
+@test "class matrix: trailing dots+spaces 'id.key.  ' trips (exit 3)" {
+  make_repo
+  in_repo "touch -- 'id.key.  '"
+  run_hook --scan-only
+  [ "$status" -eq 3 ]
+}
+
+# Double-extension decision: a name is classified by its LAST '.'-delimited
+# extension only. `secret.pem.txt`'s real extension is `txt`, so this is
+# NOT sensitive — a documented, deliberate choice (see the comment in
+# _is_sensitive_path): treating "pem/key as any extension segment" would
+# make ordinary multi-dot names (`pem.txt.old`, dated backup naming) an
+# unbounded false-positive surface, for a bypass that already leaves a
+# very recognizable rename trail for the human who disposes of guard hits.
+@test "class matrix: double-extension secret.pem.txt does NOT trip (exit 0, real ext is txt)" {
+  make_repo
+  in_repo "touch -- 'secret.pem.txt'"
+  run_hook --scan-only
+  [ "$status" -eq 0 ]
+  [ -z "$stderr" ]
+}
+
+@test "class matrix: allowlist precision — .env.example exempt (exit 0)" {
+  make_repo
+  in_repo "touch -- '.env.example'"
+  run_hook --scan-only
+  [ "$status" -eq 0 ]
+}
+
+@test "class matrix: allowlist precision — .env.example.bak trips (exit 3)" {
+  make_repo
+  in_repo "touch -- '.env.example.bak'"
+  run_hook --scan-only
+  [ "$status" -eq 3 ]
+}
+
+@test "class matrix: allowlist precision — .env.examplex trips (exit 3)" {
+  make_repo
+  in_repo "touch -- '.env.examplex'"
+  run_hook --scan-only
+  [ "$status" -eq 3 ]
+}
+
+@test "class matrix: allowlist precision — '.env.example ' (trailing space) stays exempt (exit 0)" {
+  make_repo
+  in_repo "touch -- '.env.example '"
+  run_hook --scan-only
+  [ "$status" -eq 0 ]
+}
+
+@test "class matrix control: README.md does not trip (exit 0)" {
+  make_repo
+  in_repo "touch -- 'README.md'"
+  run_hook --scan-only
+  [ "$status" -eq 0 ]
+  [ -z "$stderr" ]
+}
+
+@test "class matrix control: src.js does not trip (exit 0)" {
+  make_repo
+  in_repo "touch -- 'src.js'"
+  run_hook --scan-only
+  [ "$status" -eq 0 ]
+  [ -z "$stderr" ]
+}
+
+@test "class matrix control: main.go does not trip (exit 0)" {
+  make_repo
+  in_repo "touch -- 'main.go'"
+  run_hook --scan-only
+  [ "$status" -eq 0 ]
+  [ -z "$stderr" ]
+}
+
+@test "class matrix control: package.json does not trip (exit 0)" {
+  make_repo
+  in_repo "touch -- 'package.json'"
+  run_hook --scan-only
+  [ "$status" -eq 0 ]
+  [ -z "$stderr" ]
+}
+
+@test "class matrix control: notes.txt does not trip (exit 0)" {
+  make_repo
+  in_repo "touch -- 'notes.txt'"
+  run_hook --scan-only
+  [ "$status" -eq 0 ]
+  [ -z "$stderr" ]
+}
