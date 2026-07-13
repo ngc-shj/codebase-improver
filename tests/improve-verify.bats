@@ -59,6 +59,12 @@ run_hook_cfg_timeout() {
   run --separate-stderr bash -c "cd '$REPO' && IMPROVE_CONFIG='$cfg' IMPROVE_GATE_TIMEOUT='$timeout' bash '$HOOK' \"\$@\"" _ "$@"
 }
 
+# Run the hook with EXTRACT_CI_CHECKS pointed at a stub script (tier 3 seam).
+run_hook_ci_stub() {
+  local stub="$1"; shift
+  run --separate-stderr bash -c "cd '$REPO' && IMPROVE_CONFIG='$NOEXIST_CONFIG' EXTRACT_CI_CHECKS='$stub' bash '$HOOK' \"\$@\"" _ "$@"
+}
+
 # Run an arbitrary shell snippet with CWD set to $REPO (for git plumbing
 # assertions), returning bats $status/$output.
 run_in_repo() {
@@ -191,6 +197,40 @@ jq_field() {
   local doc="$output"
   [ "$(jq_field "$doc" '.source')" = "config" ]
   assert_jq "$doc" '[.commands[].cmd] == ["echo one","echo two"]'
+}
+
+@test "resolve: tier 3 — EXTRACT_CI_CHECKS stub used when no config/pre-pr/autodetect signal (T-F3)" {
+  make_repo
+  local stub="$BATS_TEST_TMPDIR/extract-ci-checks-stub.sh"
+  {
+    echo '#!/usr/bin/env bash'
+    echo 'echo "echo ci-one"'
+    echo 'echo "echo ci-two"'
+  } > "$stub"
+  chmod +x "$stub"
+
+  run_hook_ci_stub "$stub" resolve --json
+  [ "$status" -eq 0 ]
+  local doc="$output"
+  [ "$(jq_field "$doc" '.source')" = "ci" ]
+  assert_jq "$doc" '[.commands[].cmd] == ["echo ci-one","echo ci-two"]'
+  assert_jq "$doc" '[.commands[].name] == ["ci-1","ci-2"]'
+}
+
+@test "resolve: tier 3 — EXTRACT_CI_CHECKS stub emitting nothing falls through to autodetect/failure" {
+  make_repo
+  local stub="$BATS_TEST_TMPDIR/extract-ci-checks-empty.sh"
+  {
+    echo '#!/usr/bin/env bash'
+    echo 'true'
+  } > "$stub"
+  chmod +x "$stub"
+
+  run_hook_ci_stub "$stub" resolve --json
+  [ "$status" -eq 0 ]
+  local doc="$output"
+  [ "$(jq_field "$doc" '.source')" = "autodetect" ]
+  assert_jq "$doc" '.commands == []'
 }
 
 # ============================================================

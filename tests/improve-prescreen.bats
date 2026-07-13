@@ -50,6 +50,17 @@ run_in_repo() {
   run bash -c "cd '$REPO' && $1"
 }
 
+# Run an arbitrary shell snippet with CWD set to $REPO, without capturing
+# via bats `run` (for fixture setup steps between surface-check assertions).
+in_repo() {
+  (cd "$REPO" && eval "$1")
+}
+
+# Run the surface-check subcommand as a subprocess inside $REPO.
+run_surface_check() {
+  run --separate-stderr bash -c "cd '$REPO' && bash '$HOOK' surface-check \"\$@\"" _ "$@"
+}
+
 # jq -e assertion against an explicit JSON string (never $output directly).
 assert_jq() {
   local doc="$1" filter="$2"
@@ -129,14 +140,15 @@ add_untested_module() {
 }
 
 @test "cleanup: JSON shape — envelope and per-candidate fields" {
-  make_repo --todo-comments 1
+  make_repo --todo-comments 3
   run_hook cleanup --json
   [ "$status" -eq 0 ]
   local doc="$output"
+  assert_jq "$doc" '(.candidates | length) >= 2'
   assert_jq "$doc" 'has("task") and has("candidates") and has("skipped_detectors") and has("truncated")'
-  assert_jq "$doc" '.candidates[0] | has("id") and has("task") and has("detector") and has("title") and has("files") and has("est_lines") and has("risk") and has("score") and has("evidence")'
-  assert_jq "$doc" '.candidates[0] | (.files | type == "array") and (.est_lines | type == "number") and (.score | type == "number")'
-  assert_jq "$doc" '.candidates[0].risk | IN("low","medium","high","heuristic")'
+  assert_jq "$doc" '[.candidates[] | has("id") and has("task") and has("detector") and has("title") and has("files") and has("est_lines") and has("risk") and has("score") and has("evidence")] | all'
+  assert_jq "$doc" '[.candidates[] | (.files | type == "array") and (.est_lines | type == "number") and (.score | type == "number")] | all'
+  assert_jq "$doc" '[.candidates[].risk | IN("low","medium","high","heuristic")] | all'
 }
 
 @test "cleanup: candidates sorted by score descending" {
@@ -245,6 +257,17 @@ add_untested_module() {
   assert_jq "$doc" '[.candidates[] | .title, .evidence] | all(length <= 200)'
 }
 
+@test "cleanup: todo-stale — a tracked path containing ':' is skipped defensively, not mis-parsed or crashed (T-F2)" {
+  make_repo
+  printf '// TODO: fix this weird-path file\n' > "$REPO/weird:file.txt"
+  (cd "$REPO" && git add "weird:file.txt" && git commit -q -m "add colon-named file with a TODO")
+
+  run_hook cleanup --json
+  [ "$status" -eq 0 ]
+  local doc="$output"
+  assert_jq "$doc" '[.candidates[] | select(.detector == "todo-stale") | .files[]] | any(. == "weird:file.txt") | not'
+}
+
 # ============================================================
 # coverage — heuristic tier (3)
 # ============================================================
@@ -349,6 +372,149 @@ add_untested_module() {
   local doc="$output"
   assert_jq "$doc" '[.candidates[] | select(.detector == "coverage-config" and .module == "lib/widget.py" and .coverage_pct == 30)] | length == 1'
   assert_jq "$doc" '[.candidates[].task] | all(. == "coverage")'
+}
+
+@test "coverage: config tier — coverage_command exits 1 with no output falls through cleanly to the heuristic tier (T-F5)" {
+  [ -f "$STATE_CLI" ] || skip "hooks/improve-state.sh not present in this environment (parallel batch)"
+  make_repo
+  add_untested_module
+
+  local repo_key
+  repo_key=$(cd "$REPO" && git rev-parse --show-toplevel)
+  local cfg="$BATS_TEST_TMPDIR/config.json"
+  jq -nc --arg repo "$repo_key" --arg cov "exit 1" \
+    '{version:1, defaults:{tasks:{cleanup:true,coverage:true},
+      budgets:{max_prs_per_run:1,max_files_per_pr:5,max_lines_per_pr:200,max_candidates_shortlist:5},
+      self_review:"agent-review"},
+      repos:{($repo):{enabled:true, base_branch:null, verify:[], coverage_command:$cov}}}' \
+    > "$cfg"
+
+  run_hook_cfg "$cfg" coverage --json
+  [ "$status" -eq 0 ]
+  local doc="$output"
+  assert_jq "$doc" '[.candidates[].detector] | index("coverage-config") == null'
+  assert_jq "$doc" '[.candidates[] | select(.detector == "coverage-heuristic" and .module == "lib/widget.py")] | length == 1'
+}
+
+@test "coverage: config tier — a coverage_command line with no numeric pct is skipped, no mis-parse (T-F5)" {
+  [ -f "$STATE_CLI" ] || skip "hooks/improve-state.sh not present in this environment (parallel batch)"
+  make_repo
+  add_untested_module
+
+  local cov_out="$BATS_TEST_TMPDIR/cov-out-nonnumeric.txt"
+  printf 'lib/widget.py no-coverage-data-here\n' > "$cov_out"
+
+  local repo_key
+  repo_key=$(cd "$REPO" && git rev-parse --show-toplevel)
+  local cfg="$BATS_TEST_TMPDIR/config.json"
+  jq -nc --arg repo "$repo_key" --arg cov "cat $cov_out" \
+    '{version:1, defaults:{tasks:{cleanup:true,coverage:true},
+      budgets:{max_prs_per_run:1,max_files_per_pr:5,max_lines_per_pr:200,max_candidates_shortlist:5},
+      self_review:"agent-review"},
+      repos:{($repo):{enabled:true, base_branch:null, verify:[], coverage_command:$cov}}}' \
+    > "$cfg"
+
+  run_hook_cfg "$cfg" coverage --json
+  [ "$status" -eq 0 ]
+  local doc="$output"
+  # No numeric pct on the only emitted line -> tier 2 yields zero candidates
+  # -> falls through to the heuristic tier, same as the no-output case.
+  assert_jq "$doc" '[.candidates[].detector] | index("coverage-config") == null'
+  assert_jq "$doc" '[.candidates[] | select(.detector == "coverage-heuristic" and .module == "lib/widget.py")] | length == 1'
+}
+
+# ============================================================
+# surface-check (C6 public-surface check)
+# ============================================================
+
+@test "surface-check: green — no exported symbol removed, exit 0" {
+  make_repo
+  in_repo "cat > a.js <<'JSEOF'
+export function helper() { return 1; }
+JSEOF
+git add -A && git commit -q -m 'add helper'"
+  in_repo "git checkout -q -b work"
+  in_repo "echo '// harmless comment' >> a.js && git add -A && git commit -q -m 'comment only'"
+
+  run_surface_check --base trunk
+  [ "$status" -eq 0 ]
+  [ -z "$stderr" ]
+}
+
+@test "surface-check: red — a removed export not re-added names the symbol and exits 1" {
+  make_repo
+  in_repo "cat > a.js <<'JSEOF'
+export function helper() { return 1; }
+export const kept = 2;
+JSEOF
+git add -A && git commit -q -m 'add helper+kept'"
+  in_repo "git checkout -q -b work"
+  in_repo "cat > a.js <<'JSEOF'
+export const kept = 2;
+JSEOF
+git add -A && git commit -q -m 'remove helper'"
+
+  run_surface_check --base trunk
+  [ "$status" -eq 1 ]
+  [[ "$stderr" == *"helper"* ]]
+  [[ "$stderr" != *"kept"* ]]
+}
+
+@test "surface-check: --allow-listed symbol passes even though removed and not re-added" {
+  make_repo
+  in_repo "cat > lib.py <<'PYEOF'
+def widget():
+    return 1
+PYEOF
+git add -A && git commit -q -m 'add widget'"
+  in_repo "git checkout -q -b work"
+  in_repo "printf '' > lib.py && git add -A && git commit -q -m 'remove widget (dead code, zero-reference evidence)'"
+
+  run_surface_check --base trunk --allow widget
+  [ "$status" -eq 0 ]
+}
+
+@test "surface-check: moved — symbol removed from one file and re-added identically elsewhere passes" {
+  make_repo
+  in_repo "cat > a.go <<'GOEOF'
+package lib
+
+func Widget() int {
+	return 1
+}
+GOEOF
+git add -A && git commit -q -m 'add Widget in a.go'"
+  in_repo "git checkout -q -b work"
+  in_repo "rm a.go && cat > b.go <<'GOEOF'
+package lib
+
+func Widget() int {
+	return 1
+}
+GOEOF
+git add -A && git commit -q -m 'move Widget to b.go'"
+
+  run_surface_check --base trunk
+  [ "$status" -eq 0 ]
+}
+
+@test "surface-check: removed export inside a test-file path is excluded (not flagged)" {
+  make_repo
+  in_repo "cat > a.test.js <<'JSEOF'
+export function helperForTests() { return 1; }
+JSEOF
+git add -A && git commit -q -m 'add test helper'"
+  in_repo "git checkout -q -b work"
+  in_repo "printf '' > a.test.js && git add -A && git commit -q -m 'empty test file'"
+
+  run_surface_check --base trunk
+  [ "$status" -eq 0 ]
+}
+
+@test "surface-check: unknown argument exits 2" {
+  make_repo
+  run_surface_check --bogus
+  [ "$status" -eq 2 ]
 }
 
 # ============================================================

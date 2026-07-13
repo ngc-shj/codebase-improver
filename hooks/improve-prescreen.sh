@@ -36,6 +36,34 @@
 #       file (framework-detected glob conventions), risk:"heuristic". Never
 #       runs any detected command other than the config-supplied
 #       coverage_command (tier 2) — no other tier executes anything.
+#   surface-check [--base <ref>] [--allow <symbol>]...
+#       Public-surface regression check for cleanup diffs (C6, skills/improve/
+#       tasks/cleanup.md's "Public-surface check"). Two extractions plus a
+#       set comparison over `git diff <base>...HEAD` on non-test files:
+#         A = removed exported-declaration symbols
+#         B = added exported-declaration symbols
+#       Any symbol in A \ B (removed, not identically re-added) that is not
+#       named by an `--allow <symbol>` (the class-B dead-code exemption —
+#       one --allow per zero-reference-evidenced symbol) FAILS the check:
+#       the offending symbols are printed one per line to stderr, exit 1.
+#       Clean (A \ B, minus allow-listed, is empty) -> exit 0, silent.
+#       --base defaults to the resolved base branch (improve-verify.sh
+#       _resolve_base equivalent is NOT reimplemented here — callers pass
+#       --base explicitly; omitting it compares against the repo's default
+#       upstream tracking branch via `git diff @{u}...HEAD`, falling back to
+#       HEAD~1 when no upstream is configured, for standalone/manual use).
+#       Recognized exported-declaration patterns (conservative, per detected
+#       language; false negatives preferred over false positives):
+#         JS/TS   export function NAME / export const NAME / export class NAME
+#                 module.exports = { a, b, ... } (member list)
+#         Python  def NAME (top-level def lines in the diff)
+#         Go      func NAME(...) where NAME starts with an uppercase letter
+#         Java/C#/PHP-shaped  public ... NAME(...)
+#       Only +/- declaration lines are inspected — never full file content —
+#       so this stays cheap and diff-scoped. Non-test files only: paths
+#       matching common test-file conventions (test/tests/__tests__/spec,
+#       *.test.*, *.spec.*, *_test.*, test_*.py) are excluded from both
+#       sides of the diff before extraction.
 #
 # Output JSON (both subcommands):
 #   {task:"cleanup"|"coverage",
@@ -71,6 +99,14 @@
 # the repo). Enforced by bats: `git status --porcelain` is asserted
 # unchanged after every run in the suite.
 #
+# Known limitation (T-F2): the todo-stale detector's file:line:text parser
+# (fed by `grep -HInE`) splits each hit on ':', so a tracked file PATH
+# containing a literal ':' is unparseable — the colon(s) in the path would
+# be mistaken for the file:line separator and corrupt the extracted
+# filename/line-number/text. Such paths are defensively SKIPPED (with a
+# one-line note to stderr) rather than mis-parsed; they never crash the
+# detector and never produce a corrupt candidate.
+#
 # Exit codes: 0 success / 1 operational failure / 2 usage error.
 # Diagnostics on stderr only; --json output is a single JSON document on
 # stdout produced via jq --arg/--argjson (never string interpolation).
@@ -88,8 +124,9 @@ TODO_MAX_AGE_LOOKUP=1  # git blame is best-effort; failures degrade to age null
 usage() {
   cat >&2 <<'EOF'
 Usage: improve-prescreen.sh <subcommand>
-  cleanup --json     discover cleanup candidates (C3)
-  coverage --json     discover coverage candidates (C4)
+  cleanup --json                                    discover cleanup candidates (C3)
+  coverage --json                                    discover coverage candidates (C4)
+  surface-check [--base <ref>] [--allow <symbol>]...  public-surface regression check (C6)
 Exit: 0 ok / 1 operational / 2 usage
 EOF
 }
@@ -288,8 +325,20 @@ _detect_todo_stale() {
   # grep -H forces the file:line: prefix even when only one file matches —
   # the parser below depends on it. Per-file invocation (not xargs) keeps
   # the argv handling trivially safe for arbitrary tracked paths.
+  #
+  # T-F2: a path containing ':' is unparseable by the file:line:text split
+  # below (the colon(s) in the path would be mistaken for the separator) —
+  # such paths are skipped defensively, with a note to stderr, rather than
+  # fed to grep and mis-parsed.
   hits=$(printf '%s\n' "$files" | while IFS= read -r f; do
-    [ -n "$f" ] && [ -f "$f" ] && grep -HInE 'TODO|FIXME' -- "$f" 2>/dev/null
+    [ -n "$f" ] || continue
+    case "$f" in
+      *:*)
+        echo "improve-prescreen: todo-stale: skipping path containing ':' (unparseable): $f" >&2
+        continue
+        ;;
+    esac
+    [ -f "$f" ] && grep -HInE 'TODO|FIXME' -- "$f" 2>/dev/null
   done || true)
   if [ -z "$hits" ]; then
     skipped=$(jq -c '. + [{detector: "todo-stale", reason: "no TODO/FIXME comments found"}]' <<<"$skipped")
@@ -704,8 +753,146 @@ cmd_coverage() {
   return 0
 }
 
+# ---------------------------------------------------------------------------
+# surface-check (C6 public-surface check)
+# ---------------------------------------------------------------------------
+
+# Test-file path exclusion, mirroring the coverage heuristic tier's
+# convention (test/tests/__tests__/spec dirs, *.test.*/*.spec.*/*_test.*,
+# test_*.py).
+_is_test_path() {
+  case "$1" in
+    */test/*|*/tests/*|*/__tests__/*|*/spec/*|test/*|tests/*|__tests__/*|spec/*) return 0 ;;
+  esac
+  case "$1" in
+    *.test.*|*.spec.*|*_test.*|test_*.py) return 0 ;;
+  esac
+  return 1
+}
+
+# Extract exported-declaration SYMBOL NAMES from one side's +/- diff lines
+# (already filtered to the given prefix char by the caller). Conservative,
+# per-language patterns (documented in the header): a line that matches
+# none of them contributes nothing — false negatives over false positives.
+# $1 = newline-separated diff lines (with their leading +/- still attached)
+_extract_surface_symbols() {
+  local lines="$1" line sym
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    # Strip the leading +/- marker for pattern matching below.
+    local body="${line:1}"
+
+    # JS/TS: export function NAME / export const NAME / export class NAME
+    sym=$(printf '%s\n' "$body" | sed -nE 's/^[[:space:]]*export[[:space:]]+(function|const|class)[[:space:]]+([A-Za-z_$][A-Za-z0-9_$]*).*/\2/p')
+    [ -n "$sym" ] && printf '%s\n' "$sym"
+
+    # JS/TS: module.exports = { a, b, ... } — member list.
+    case "$body" in
+      *module.exports*)
+        printf '%s\n' "$body" | grep -oE '\{[^}]*\}' | tr -d '{}' | tr ',' '\n' \
+          | sed -E 's/^[[:space:]]+|[[:space:]]+$//g' | sed -E 's/:.*//' \
+          | grep -E '^[A-Za-z_$][A-Za-z0-9_$]*$' || true
+        ;;
+    esac
+
+    # Python: top-level def NAME(...)
+    sym=$(printf '%s\n' "$body" | sed -nE 's/^[[:space:]]*def[[:space:]]+([A-Za-z_][A-Za-z0-9_]*).*/\1/p')
+    [ -n "$sym" ] && printf '%s\n' "$sym"
+
+    # Go: func NAME(...) where NAME starts uppercase (exported).
+    sym=$(printf '%s\n' "$body" | sed -nE 's/^[[:space:]]*func[[:space:]]+([A-Z][A-Za-z0-9_]*)\(.*/\1/p')
+    [ -n "$sym" ] && printf '%s\n' "$sym"
+
+    # Java/C#/PHP-shaped: public ... NAME(...)
+    sym=$(printf '%s\n' "$body" | sed -nE 's/^[[:space:]]*public[^(]*[[:space:]]([A-Za-z_][A-Za-z0-9_]*)\(.*/\1/p')
+    [ -n "$sym" ] && printf '%s\n' "$sym"
+  done <<<"$lines"
+}
+
+cmd_surface_check() {
+  local base="" allow=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --base)
+        [ $# -ge 2 ] || { echo "improve-prescreen: --base needs a ref" >&2; return 2; }
+        base="$2"; shift 2 ;;
+      --allow)
+        [ $# -ge 2 ] || { echo "improve-prescreen: --allow needs a symbol" >&2; return 2; }
+        allow+=("$2"); shift 2 ;;
+      *) echo "improve-prescreen: unknown surface-check argument: $1" >&2; return 2 ;;
+    esac
+  done
+
+  git rev-parse --is-inside-work-tree >/dev/null 2>&1 || {
+    echo "improve-prescreen: not inside a git work tree" >&2
+    return 1
+  }
+
+  local range
+  if [ -n "$base" ]; then
+    range="${base}...HEAD"
+  elif git rev-parse -q --verify '@{u}' >/dev/null 2>&1; then
+    range='@{u}...HEAD'
+  else
+    range='HEAD~1...HEAD'
+  fi
+
+  local files
+  files=$(git diff --name-only "$range" -- . 2>/dev/null) || {
+    echo "improve-prescreen: surface-check: git diff --name-only failed for range $range" >&2
+    return 1
+  }
+
+  local non_test_files="" f
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    _is_test_path "$f" && continue
+    non_test_files="${non_test_files}${f}"$'\n'
+  done <<<"$files"
+
+  local removed_syms='' added_syms=''
+  if [ -n "$non_test_files" ]; then
+    local diff_lines
+    diff_lines=$(git diff "$range" -- $(printf '%s\n' "$non_test_files" | sed '/^$/d') 2>/dev/null) || diff_lines=""
+
+    local removed_lines added_lines
+    removed_lines=$(printf '%s\n' "$diff_lines" | grep -E '^-' | grep -vE '^---' || true)
+    added_lines=$(printf '%s\n' "$diff_lines" | grep -E '^\+' | grep -vE '^\+\+\+' || true)
+
+    removed_syms=$(_extract_surface_symbols "$removed_lines" | sort -u)
+    added_syms=$(_extract_surface_symbols "$added_lines" | sort -u)
+  fi
+
+  local missing sym allowed
+  missing=""
+  while IFS= read -r sym; do
+    [ -n "$sym" ] || continue
+    if grep -qxF "$sym" <<<"$added_syms" 2>/dev/null; then
+      continue
+    fi
+    allowed=0
+    local a
+    for a in "${allow[@]:-}"; do
+      [ -n "$a" ] && [ "$a" = "$sym" ] && { allowed=1; break; }
+    done
+    [ "$allowed" -eq 1 ] && continue
+    missing="${missing}${sym}"$'\n'
+  done <<<"$removed_syms"
+
+  if [ -n "$missing" ]; then
+    echo "improve-prescreen: surface-check: removed public symbol(s) not re-added (and not --allow-listed):" >&2
+    printf '%s\n' "$missing" | while IFS= read -r sym; do
+      [ -n "$sym" ] && echo "  $sym" >&2
+    done
+    return 1
+  fi
+
+  return 0
+}
+
 case "${1:-}" in
-  cleanup)  shift; cmd_cleanup "$@" ;;
-  coverage) shift; cmd_coverage "$@" ;;
-  *)        usage; exit 2 ;;
+  cleanup)       shift; cmd_cleanup "$@" ;;
+  coverage)      shift; cmd_coverage "$@" ;;
+  surface-check) shift; cmd_surface_check "$@" ;;
+  *)             usage; exit 2 ;;
 esac

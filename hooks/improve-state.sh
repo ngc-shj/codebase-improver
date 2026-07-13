@@ -48,7 +48,9 @@
 # non-symlink, user-owned files (_trusted_file). An untrusted/absent
 # config falls back to defaults; an untrusted/absent state file is
 # treated as "no state" (reseeded on next write). Corrupt state JSON is
-# quarantined to improve.json.corrupt.<epoch> and reseeded empty. Writes
+# quarantined to improve.json.corrupt.<epoch>.<pid>.<random> and reseeded
+# empty (the pid/random suffix guarantees uniqueness even when two
+# corruptions happen under the same pinned IMPROVE_NOW second). Writes
 # are atomic: mktemp in the state dir + chmod 0600 + mv, refusing to
 # write through a symlinked target; the state dir is created 0700.
 #
@@ -252,7 +254,10 @@ _state_json() {
     return 0
   fi
   if ! jq -e . "$STATE" >/dev/null 2>&1; then
-    local quarantine="${STATE}.corrupt.$(_now)"
+    # Append PID + RANDOM (not just epoch seconds) so two corruptions under
+    # the same pinned IMPROVE_NOW second never clobber each other's
+    # quarantine file (T-F4).
+    local quarantine="${STATE}.corrupt.$(_now).$$.${RANDOM}"
     mv "$STATE" "$quarantine" 2>/dev/null || true
     echo "improve-state: corrupt state quarantined to $quarantine; reseeding" >&2
     _write_state "$(_fresh_state)" || return 0

@@ -10,6 +10,7 @@
 # Usage:
 #   improve-rollback.sh --orig <branch> --work <branch> [--base <branch>]
 #                        [--record <file>]
+#   improve-rollback.sh --scan-only
 #
 #   --orig <branch>   branch to restore (ORIG_BRANCH, recorded at Step 0)
 #   --work <branch>   work branch to WIP-commit-and-delete
@@ -28,6 +29,15 @@
 #                      --record skips this specific confirmation (the
 #                      caller may still be trusted to pass the correct
 #                      --work value; the other refusal cases still apply).
+#   --scan-only       runs ONLY the sensitive-file scan (below) against the
+#                      CURRENT repo's porcelain state — no --orig/--work
+#                      required, nothing else in this file executes. Same
+#                      output contract as the guard inside rollback: exit 0
+#                      and silent on a clean scan, exit 3 with the offending
+#                      paths (one per line) on stderr on a hit. Intended for
+#                      pipeline.md Step 4 to gate BEFORE any branch work
+#                      starts, reusing this file as the single scan
+#                      implementation (never duplicated).
 #
 # Refusal cases (checked FIRST, in this order; each exits nonzero WITHOUT
 # deleting/committing/switching anything; message to stderr):
@@ -38,13 +48,18 @@
 #   5. --record given but missing/unreadable, or its work= line does not
 #      match --work                                 -> exit 2
 #
-# Sensitive-file guard (SEC-R2-F2), checked BEFORE any WIP-commit: new or
-# modified paths in `git status --porcelain` are scanned (case-insensitive
-# basename match) against: .env* (except .env.example), *.pem, *.key,
-# id_rsa*, credentials.json. Any hit aborts with the offending PATHS ONLY
-# (never file contents) printed to stderr, exit 3, nothing committed, no
-# branch switch. This is the documented C8 acceptance exception: after an
-# abort here the repo is deliberately left dirty on the work branch.
+# Sensitive-file guard (SEC-R2-F2, hardened by SEC-R3-CRIT-1), checked
+# BEFORE any WIP-commit: new/modified/renamed paths from
+# `git status --porcelain -z` (NUL-separated — never the quoted, line-based
+# form, which mis-parses paths containing a backslash/quote/control byte)
+# are scanned (case-insensitive basename match) against: .env* (except
+# .env.example), *.pem, *.key, id_rsa*, credentials.json. Any hit aborts
+# with the offending PATHS ONLY (never file contents) printed to stderr,
+# exit 3, nothing committed, no branch switch. This is the documented C8
+# acceptance exception: after an abort here the repo is deliberately left
+# dirty on the work branch. (SEC-R3-MINOR-1: the old ' -> ' substring
+# heuristic for renames is gone — renames are now detected from the
+# porcelain status letter and their old-path record is scanned directly.)
 #
 # Main path: if the work branch's tree is dirty, `git add -A && git commit`
 # a WIP commit on the work branch; then `git checkout <orig>`; then
@@ -55,7 +70,8 @@
 # patterns, repo-wide).
 #
 # Exit codes: 0 success / 2 refusal (nothing touched) / 3 sensitive-file
-#   guard abort (nothing committed, no branch switch, tree left dirty).
+#   guard abort (nothing committed, no branch switch, tree left dirty for
+#   the main rollback path; repo untouched for --scan-only).
 # Diagnostics always go to stderr.
 
 set -u
@@ -63,6 +79,7 @@ set -u
 usage() {
   cat >&2 <<'EOF'
 Usage: improve-rollback.sh --orig <branch> --work <branch> [--base <branch>] [--record <file>]
+       improve-rollback.sh --scan-only
 Exit: 0 ok / 2 refusal (nothing touched) / 3 sensitive-file guard abort (tree left dirty)
 EOF
 }
@@ -87,27 +104,66 @@ _is_sensitive_path() {
   return 1
 }
 
-# Scans `git status --porcelain` new/modified paths for sensitive-file
+# Scans `git status --porcelain -z` new/modified paths for sensitive-file
 # hits. Prints matching paths (one per line) on stdout; returns 1 if any
 # were found, 0 otherwise. Must be called with CWD inside the repo.
+#
+# Uses the NUL-separated (-z) porcelain form so paths are never C-quoted
+# (git's normal --porcelain quotes any path containing a backslash, quote,
+# or control byte, which previously broke the line-based basename/suffix
+# match — SEC-R3-CRIT-1). Each record is "XY PATH\0"; a rename/copy
+# (X or Y == 'R'/'C') is followed by a SEPARATE NUL-terminated record
+# holding the OLD path with no status prefix. This scan reads that old-path
+# record too (rather than skipping it) and checks it as well — scanning
+# BOTH old and new paths is simpler than tracking rename state across
+# iterations and is still conservative (a false positive here only means a
+# harmless extra abort, never a bypass).
 _scan_sensitive() {
-  local hits="" line path status_code
-  while IFS= read -r line; do
-    [ -n "$line" ] || continue
-    status_code="${line:0:2}"
-    path="${line:3}"
-    # Renames report as "old -> new"; the new path is what now exists.
-    case "$path" in
-      *' -> '*) path="${path#* -> }" ;;
-    esac
+  local hits="" record status_code path
+  while IFS= read -r -d '' record; do
+    [ -n "$record" ] || continue
+    status_code="${record:0:2}"
+    path="${record:3}"
     if _is_sensitive_path "$path"; then
       hits="${hits}${path}"$'\n'
     fi
-  done < <(git status --porcelain 2>/dev/null)
+    case "$status_code" in
+      R*|*R|C*|*C)
+        # Old-path record: no status prefix, just the bare path.
+        if IFS= read -r -d '' path; then
+          if _is_sensitive_path "$path"; then
+            hits="${hits}${path}"$'\n'
+          fi
+        fi
+        ;;
+    esac
+  done < <(git status --porcelain -z 2>/dev/null)
 
   [ -z "$hits" ] && return 0
   printf '%s' "$hits"
   return 1
+}
+
+# --scan-only: run ONLY the sensitive-file scan against the current repo's
+# porcelain state. No --orig/--work required. Same output contract as the
+# guard inside cmd_rollback: silent + exit 0 on a clean scan; offending
+# paths (one per line) on stderr + exit 3 on a hit. Repo is never touched.
+cmd_scan_only() {
+  git rev-parse --is-inside-work-tree >/dev/null 2>&1 || {
+    echo "improve-rollback: not inside a git work tree" >&2
+    return 2
+  }
+
+  local sensitive_hits
+  if ! sensitive_hits=$(_scan_sensitive); then
+    echo "improve-rollback: sensitive-shaped file(s) found in the work tree:" >&2
+    printf '%s\n' "$sensitive_hits" | while IFS= read -r p; do
+      [ -n "$p" ] && echo "  $p" >&2
+    done
+    return 3
+  fi
+
+  return 0
 }
 
 cmd_rollback() {
@@ -205,6 +261,16 @@ cmd_rollback() {
 
   return 0
 }
+
+if [ "${1:-}" = "--scan-only" ]; then
+  shift
+  if [ $# -gt 0 ]; then
+    echo "improve-rollback: --scan-only takes no further arguments" >&2
+    exit 2
+  fi
+  cmd_scan_only
+  exit $?
+fi
 
 cmd_rollback "$@"
 exit $?

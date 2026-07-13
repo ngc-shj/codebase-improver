@@ -25,9 +25,9 @@ current step needs.
 ## Entry Conditions
 
 - **Not a git repo / dirty tree / detached HEAD / shallow clone / base unresolvable**:
-  `bash hooks/improve-verify.sh preflight --json` reports the failure; print the named
+  `bash ~/.claude/hooks/improve-verify.sh preflight --json` reports the failure; print the named
   reason and STOP. Nothing is created.
-- **Repo opted out** (`bash hooks/improve-state.sh config --json` exits 3): print the
+- **Repo opted out** (`bash ~/.claude/hooks/improve-state.sh config --json` exits 3): print the
   opt-out message (config `enabled:false` for this repo) and STOP.
 - **Preconditions pass**: proceed to pipeline.md Step 0.
 
@@ -45,7 +45,7 @@ current step needs.
 | 7 | Push + PR: draft composed, human approves, `gh pr create` | pipeline.md |
 | 8 | Ledger update (shipped/declined/run) + run summary | pipeline.md |
 
-Any failure at steps 4–7 runs the rollback path (`hooks/improve-rollback.sh`), declines
+Any failure at steps 4–7 runs the rollback path (`~/.claude/hooks/improve-rollback.sh`), declines
 the candidate with a named reason, and continues to the next approved candidate.
 
 ## Non-negotiable invariants (full statements in pipeline.md)
@@ -57,12 +57,12 @@ the candidate with a named reason, and continues to the next approved candidate.
 - **Never merge**: this skill opens PRs; it never merges, never force-pushes, and never
   pushes to or edits the base branch.
 - **Rollback protocol**: any gate failure restores the repo exactly via
-  `hooks/improve-rollback.sh` — never `git reset --hard` / `git clean` / stash juggling.
+  `~/.claude/hooks/improve-rollback.sh` — never `git reset --hard` / `git clean` / stash juggling.
 - **No artifacts committed into the target repo** beyond the improvement itself; no
   review/report files are written under the target repo's own directories.
 - **State is never committed**: `~/.claude/state/improve.json` and
   `~/.claude/improve.config.json` are never `git add`/`git commit`ed to any repo.
 - **Untrusted text stays fenced**: every repo-sourced fragment (title, evidence, TODO
-  excerpt) reaches a commit or PR body only through `hooks/improve-render.sh fence`, and
-  reaches a shell/git command only through `hooks/improve-render.sh slug` or as a quoted
+  excerpt) reaches a commit or PR body only through `~/.claude/hooks/improve-render.sh fence`, and
+  reaches a shell/git command only through `~/.claude/hooks/improve-render.sh slug` or as a quoted
   argument.

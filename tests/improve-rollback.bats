@@ -284,6 +284,78 @@ make_work_branch() {
   [ "$output" = "improve/2026-07-13-multi" ]
 }
 
+@test "sensitive guard (SEC-R3-CRIT-1): server.pem under a backslash-named directory still trips the guard" {
+  # `git status --porcelain` (line-based, no -z) C-quotes any path containing
+  # a backslash, so the old basename extraction produced a trailing quote
+  # character and missed the *.pem suffix match — a silent guard bypass.
+  # The -z NUL-separated rewrite never quotes paths, so this must abort.
+  # The directory itself is committed first (a plain porcelain entry for an
+  # untracked DIRECTORY only reports the directory path, not the file
+  # inside it — an orthogonal git behavior, not what this fix addresses);
+  # only server.pem is left dirty/untracked inside it.
+  make_repo
+  make_work_branch "improve/2026-07-13-backslash"
+  in_repo "mkdir -p 'weird\\dir' && echo placeholder > 'weird\\dir/.gitkeep' && git add -A && git commit -q -m 'add weird dir'"
+  in_repo "echo x > 'weird\\dir/server.pem'"
+
+  run_hook --orig trunk --work improve/2026-07-13-backslash
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"server.pem"* ]]
+
+  run_in_repo "git branch --show-current"
+  [ "$output" = "improve/2026-07-13-backslash" ]
+  run_in_repo "git status --porcelain"
+  [ -n "$output" ]
+}
+
+@test "sensitive guard: staged rename to .env trips the guard (new-path record)" {
+  make_repo
+  make_work_branch "improve/2026-07-13-rename"
+  in_repo "git mv src/main.txt .env"
+
+  run_hook --orig trunk --work improve/2026-07-13-rename
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *".env"* ]]
+
+  run_in_repo "git branch --show-current"
+  [ "$output" = "improve/2026-07-13-rename" ]
+}
+
+# ============================================================
+# --scan-only mode (pipeline.md Step 4 gate)
+# ============================================================
+
+@test "--scan-only: clean repo exits 0, silent" {
+  make_repo
+  run_hook --scan-only
+  [ "$status" -eq 0 ]
+  [ -z "$stderr" ]
+}
+
+@test "--scan-only: planted .env exits 3 with the path on stderr, repo untouched" {
+  make_repo
+  in_repo "printf 'SECRET=x\n' > .env"
+  local head_before
+  head_before=$(in_repo 'git rev-parse HEAD')
+
+  run_hook --scan-only
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *".env"* ]]
+
+  [ "$(in_repo 'git rev-parse HEAD')" = "$head_before" ]
+  run_in_repo "git branch --show-current"
+  [ "$output" = "trunk" ]
+  run_in_repo "git status --porcelain"
+  [ -n "$output" ]
+  [[ "$output" == *".env"* ]]
+}
+
+@test "--scan-only: unknown trailing argument exits 2" {
+  make_repo
+  run_hook --scan-only extra-arg
+  [ "$status" -eq 2 ]
+}
+
 # ============================================================
 # usage
 # ============================================================

@@ -201,6 +201,26 @@ write_config() {
   [ "$quarantine_count" -ge 1 ]
 }
 
+@test "corrupt state (T-F4): two corruptions under the same pinned IMPROVE_NOW produce two distinct quarantine files" {
+  mkdir -p "$(dirname "$STATE")"
+
+  # First corruption + reseed, both under the SAME pinned clock (run_state
+  # always uses $NOW) — the quarantine filename must not collide on epoch
+  # seconds alone.
+  printf '{not valid json (first)' > "$STATE"
+  run_state show --json
+  [ "$status" -eq 0 ]
+
+  # Second corruption + reseed, same pinned clock second.
+  printf '{not valid json (second)' > "$STATE"
+  run_state show --json
+  [ "$status" -eq 0 ]
+
+  local quarantine_count
+  quarantine_count=$(find "$(dirname "$STATE")" -maxdepth 1 -name "$(basename "$STATE").corrupt.*" | wc -l)
+  [ "$quarantine_count" -eq 2 ]
+}
+
 # ============================================================
 # ledger CRUD
 # ============================================================

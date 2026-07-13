@@ -38,6 +38,12 @@
 #                          typically 124), never a skip.
 #   IMPROVE_NOW            epoch seconds override for the report's `at`
 #                           field (test clock seam, mirrors improve-state.sh).
+#   EXTRACT_CI_CHECKS      path to the tier-3 CI-check extractor script
+#                          (default $HOME/.claude/hooks/extract-ci-checks.sh).
+#                          Test/deployment seam mirroring the IMPROVE_CONFIG/
+#                          IMPROVE_STATE override pattern in improve-state.sh
+#                          — lets tests point tier 3 at a stub without
+#                          touching the real $HOME.
 #
 # Exit codes: 0 success / 1 operational failure (red gate, regression) /
 #   2 usage or invalid-baseline error.
@@ -56,7 +62,7 @@ set -u
 
 HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 IMPROVE_STATE_CLI="$HOOK_DIR/improve-state.sh"
-EXTRACT_CI_CHECKS="$HOME/.claude/hooks/extract-ci-checks.sh"
+EXTRACT_CI_CHECKS="${EXTRACT_CI_CHECKS:-$HOME/.claude/hooks/extract-ci-checks.sh}"
 
 command -v jq >/dev/null 2>&1 || { echo "improve-verify: jq is required" >&2; exit 2; }
 
@@ -69,7 +75,8 @@ Usage: improve-verify.sh <subcommand>
   resolve [--json]                           resolved verify commands + source tier
   baseline --out <report.json>               run all commands; write report
   post --baseline <report.json> [--json]     re-run baseline's command list; compare
-Env: IMPROVE_GATE_TIMEOUT (default 1800), IMPROVE_NOW (epoch seconds test seam)
+Env: IMPROVE_GATE_TIMEOUT (default 1800), IMPROVE_NOW (epoch seconds test seam),
+     EXTRACT_CI_CHECKS (tier-3 CI-check extractor path override)
 Exit: 0 ok / 1 operational (red gate, regression) / 2 usage/invalid-baseline
 EOF
 }
