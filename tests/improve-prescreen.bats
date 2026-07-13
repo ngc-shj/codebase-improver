@@ -620,3 +620,11 @@ git add -A && git commit -q -m 'add foo'"
   run jq -e . <<<"$output"
   [ "$status" -eq 0 ]
 }
+
+@test "surface-check: not inside a git work tree exits 2 (run error, not a verdict — F3)" {
+  local outside="$BATS_TEST_TMPDIR/not-a-repo"
+  mkdir -p "$outside"
+  run --separate-stderr bash -c "cd '$outside' && bash '$HOOK' surface-check --base HEAD"
+  [ "$status" -eq 2 ]
+  [[ "$stderr" == *"not inside a git work tree"* ]]
+}

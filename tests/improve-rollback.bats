@@ -475,3 +475,39 @@ make_work_branch() {
   [ "$status" -eq 2 ]
   [[ "$stderr" == *"unknown argument"* ]]
 }
+
+# ============================================================
+# sensitive-file guard: trailing-char anchor evasion (Round-3 SEC)
+# suffix/exact-anchored patterns (*.pem, credentials.json) only fire on the
+# exact tail; a decorated name like "server.pem " or "credentials.json." must
+# still trip the guard after trailing whitespace/dots are normalized away.
+# ============================================================
+
+@test "sensitive guard: trailing space on server.pem still trips (exit 3)" {
+  make_repo
+  in_repo "touch -- 'server.pem '"
+  run_hook --scan-only
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"server.pem"* ]]
+}
+
+@test "sensitive guard: trailing dot on credentials.json still trips (exit 3)" {
+  make_repo
+  in_repo "touch -- 'credentials.json.'"
+  run_hook --scan-only
+  [ "$status" -eq 3 ]
+}
+
+@test "sensitive guard: trailing dots+spaces on a .pem still trips (exit 3)" {
+  make_repo
+  in_repo "touch -- 'id.key. '"
+  run_hook --scan-only
+  [ "$status" -eq 3 ]
+}
+
+@test "sensitive guard: .env.example (allowlist) is still exempt after normalization (exit 0)" {
+  make_repo
+  in_repo "touch -- '.env.example'"
+  run_hook --scan-only
+  [ "$status" -eq 0 ]
+}

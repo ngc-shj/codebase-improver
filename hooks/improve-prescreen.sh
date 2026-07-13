@@ -824,8 +824,12 @@ cmd_surface_check() {
   done
 
   git rev-parse --is-inside-work-tree >/dev/null 2>&1 || {
+    # exit 2 (run error), NOT 1: exit 1 is reserved for "removed public
+    # symbol found" (a real surface regression the caller declines on).
+    # A check that could not run must not read as a clean-or-regression
+    # verdict (F3).
     echo "improve-prescreen: not inside a git work tree" >&2
-    return 1
+    return 2
   }
 
   local range

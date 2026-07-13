@@ -85,6 +85,8 @@ bash ~/.claude/hooks/improve-prescreen.sh surface-check --base <resolved-base> \
 ```
 
 Exit 1 (removed symbols named on stderr) → decline the candidate. Exit 0 → clean.
+Exit 2 → the check could not run (bad args, or not inside a git work tree — see
+stderr); treat as a run error, not a clean pass and not a surface regression.
 
 ## Evidence obligations per class
 

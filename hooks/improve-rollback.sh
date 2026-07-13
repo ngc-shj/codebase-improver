@@ -101,6 +101,16 @@ _is_sensitive_path() {
   local lower
   lower=$(printf '%s' "$base" | tr '[:upper:]' '[:lower:]')
 
+  # Strip trailing whitespace and dots before matching (SEC — suffix/exact-
+  # anchored patterns below only fire on the exact tail, so `server.pem `
+  # (trailing space) or `credentials.json.` would otherwise slip past a
+  # `*.pem` / `credentials.json` match. A trailing-dot/space filename is
+  # already a red flag on its own; normalizing here fails safe rather than
+  # letting the decoration defeat the anchor). The allowlist exemption is
+  # evaluated against the normalized form too, so `.env.example ` is NOT a
+  # way to smuggle an allow.
+  lower="${lower%"${lower##*[![:space:].]}"}"
+
   case "$lower" in
     .env.example) return 1 ;;
     .env*) return 0 ;;

@@ -262,15 +262,16 @@ specific input shape (see its header) — compose the expected payloads and pipe
 them in:
 
 ```bash
-# Title: classify-changes output + summarize-diff output, joined by the separator.
-{ git diff <resolved-base>...HEAD | bash ~/.claude/hooks/llm-commands.sh classify-changes
+# Title: classify-changes (wants the changed-file-path LIST, not the diff body)
+# + summarize-diff (wants the diff), joined by the separator generate-pr-title expects.
+{ git diff <resolved-base>...HEAD --name-only | bash ~/.claude/hooks/llm-commands.sh classify-changes
   echo '=== OLLAMA-INPUT-SEPARATOR ==='
   git diff <resolved-base>...HEAD | bash ~/.claude/hooks/llm-commands.sh summarize-diff
 } | bash ~/.claude/hooks/llm-commands.sh generate-pr-title
 
-# Body: commit log + diff stat (the shapes generate-pr-body documents).
+# Body: a SINGLE block of commit log + diff stat (generate-pr-body takes one
+# undifferentiated block — no separator line).
 { git log <resolved-base>..HEAD --oneline
-  echo '=== OLLAMA-INPUT-SEPARATOR ==='
   git diff <resolved-base>...HEAD --stat
 } | bash ~/.claude/hooks/llm-commands.sh generate-pr-body
 ```
