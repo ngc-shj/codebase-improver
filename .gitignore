@@ -1,0 +1,8 @@
+# local editor/OS noise
+.DS_Store
+*.swp
+
+# never commit local state or secrets
+.env
+.env.*
+!.env.example
