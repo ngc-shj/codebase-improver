@@ -73,3 +73,30 @@ Caught during the batch's own verification.
 ## Deferred parity gaps
 
 None — no CI config exists (SC9); the repo gate is `bats tests/` directly.
+
+## Manual E2E checklist execution (2026-07-13, pre-PR obligation)
+
+Executed against fixture repos in the session scratchpad, using the repo-local
+hooks (pre-install) with `IMPROVE_STATE`/`IMPROVE_CONFIG` env seams so no real
+user state was touched. Results per plan checklist row:
+
+| Row | Condition | Observed | Verdict |
+|-----|-----------|----------|---------|
+| 0 | dirty tree | `{ok:false,failed:"dirty-tree"}`, exit 1 | pass |
+| 0 | detached HEAD | `{ok:false,failed:"detached-head"}`, exit 1 | pass |
+| 0 | green | base=trunk, remote=origin resolved | pass |
+| 1 | `--red-gate test` | baseline exit 1, report names test:1, no branch created | pass |
+| 2 | ledger pre-seeded shipped id | id absent after subtraction | pass |
+| 2 | over-budget presentation | prose row; budget fields (est_lines/files + clamped budgets) verified available | pass (data-level) |
+| 4 | cleanup applied | scan-only exit 0 → commit exists before step 5 | pass |
+| 4b | coverage gates | test-file-only diff → prod-untouched grep OK, post green (test-gen delegation itself = VE3 blocked-deferred) | pass |
+| 5 | injected regression | post exit 1 naming test:1 → rollback → trunk restored, porcelain empty, work branch gone → mark-declined recorded | pass |
+| 6 | agent-review present | `detect` → ollama/codex/claude; triage is prose | pass (availability) |
+| 6b | fix-then-recheck | prose orchestration — covered by the blanket prose-ordering residual-risk note | recorded |
+| 7 | no `gh` on PATH | absence detection demonstrated; pipeline stops before push per prose | pass |
+| 8 | success bookkeeping | mark-shipped/mark-declined/mark-run; ledger shows shipped:1 declined:1 last_run stamped | pass |
+
+Note (process): the first row-5 attempt read `post`'s exit status through a
+`| head` pipe — an R44 violation in the E2E harness itself, caught and redone
+unpiped. Recorded here as a reminder that R44 applies to verification harnesses,
+not only product code.

@@ -843,8 +843,10 @@ cmd_surface_check() {
 
   local files
   files=$(git diff --name-only "$range" -- . 2>/dev/null) || {
+    # exit 2 (run error), not 1: a failed git-diff means the check could not
+    # run — it is not a clean pass and not a surface regression (F3 class).
     echo "improve-prescreen: surface-check: git diff --name-only failed for range $range" >&2
-    return 1
+    return 2
   }
 
   local non_test_files="" f
