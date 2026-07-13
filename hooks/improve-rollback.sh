@@ -340,15 +340,22 @@ _scan_sensitive() {
 # Mechanism: `git log --format=%H <base>..<head>` lists every commit in the
 # range (oldest..newest is irrelevant — every commit is inspected
 # independently); for each sha, `git diff-tree --no-commit-id --name-status
-# -z -M -C -m --root --diff-filter=AMRC -r <sha>` gives that COMMIT's own
-# introductions only — added (A), modified (M), rename-target (R, preceded
-# by the NUL-terminated old path), copy-target (C, likewise) — with -M/-C
-# enabling the same rename/copy detection `git diff` uses by default (verified:
-# diff-tree does NOT detect renames without -M, unlike plain `git diff`).
-# --diff-filter=AMRC excludes deletions (D) from git's own output, so a
-# commit that ONLY deletes a path (the base-preexisting-then-removed case)
-# produces empty output for that commit and is correctly never a hit — the
+# -z -M -C -m --root --diff-filter=AMRCT -r <sha>` gives that COMMIT's own
+# introductions only — added (A), modified (M), type-changed (T), rename-target
+# (R, preceded by the NUL-terminated old path), copy-target (C, likewise) —
+# with -M/-C enabling the same rename/copy detection `git diff` uses by default
+# (verified: diff-tree does NOT detect renames without -M, unlike plain
+# `git diff`). --diff-filter=AMRCT excludes ONLY deletions (D) from git's own
+# output, so a commit that ONLY deletes a path (the base-preexisting-then-removed
+# case) produces empty output for that commit and is correctly never a hit — the
 # work branch introduced nothing there.
+#
+# SEC-R7 (type change): T MUST be in the filter. A base-preexisting sensitive
+# NAME (e.g. `server.pem` as an innocuous symlink) replaced by the work branch
+# with a real file carrying key material is reported by git as `T server.pem`,
+# not A/M — so `--diff-filter=AMRC` (no T) dropped it and the secret-shaped
+# blob shipped. T is an introduction of new content under a sensitive name and
+# is classified through the same default (single-path-record) branch as A/M.
 #
 # SEC-R6-CRIT-1 (merge commits): `git diff-tree` on a MERGE commit produces
 # NO output by default — it exits 0, silently, so a secret introduced by the
@@ -414,7 +421,7 @@ _scan_sensitive_committed() {
       echo "improve-rollback: committed scan could not create a temp file" >&2
       return 2
     }
-    if ! git diff-tree --no-commit-id --name-status -z -M -C -m --root --diff-filter=AMRC -r "$sha" >"$difftmp" 2>/dev/null; then
+    if ! git diff-tree --no-commit-id --name-status -z -M -C -m --root --diff-filter=AMRCT -r "$sha" >"$difftmp" 2>/dev/null; then
       rm -f "$shalist_tmp" "$difftmp"
       echo "improve-rollback: committed scan git-diff-tree failed for commit $sha" >&2
       return 2

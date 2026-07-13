@@ -1118,3 +1118,28 @@ make_work_branch() {
   run_hook --scan-only --base trunk --head improve/2026-07-14-cleanmerge
   [ "$status" -eq 0 ]
 }
+
+@test "SEC-R7: a base symlink at a sensitive name, replaced by a real key file (type change T), IS flagged" {
+  make_repo
+  # base carries `server.pem` as an innocuous symlink; the work branch replaces
+  # it with a real file holding key material. git reports this as `T server.pem`
+  # (type change), which --diff-filter=AMRC (no T) silently dropped — the
+  # secret-shaped blob would then ship. Must be caught.
+  in_repo "ln -s /dev/null server.pem && git add server.pem && git commit -q -m 'base: pem as symlink'"
+  make_work_branch "improve/2026-07-14-typechange"
+  in_repo "rm server.pem && printf 'PRIVATE KEY\n' > server.pem && git add server.pem && git commit -q -m 'replace symlink with real key file'"
+
+  run_hook --scan-only --base trunk --head improve/2026-07-14-typechange
+  [ "$status" -eq 3 ]
+  [[ "$stderr" == *"server.pem"* ]]
+}
+
+@test "SEC-R7: an innocuous-named type change is not flagged" {
+  make_repo
+  in_repo "ln -s /dev/null notes.txt && git add notes.txt && git commit -q -m 'base symlink'"
+  make_work_branch "improve/2026-07-14-tc-innocuous"
+  in_repo "rm notes.txt && printf 'x\n' > notes.txt && git add notes.txt && git commit -q -m 'realize file'"
+
+  run_hook --scan-only --base trunk --head improve/2026-07-14-tc-innocuous
+  [ "$status" -eq 0 ]
+}

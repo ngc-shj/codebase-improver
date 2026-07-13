@@ -356,13 +356,28 @@ embedded in an ordinarily-named file. Content scanning (gitleaks over
 `<base>..<work-branch>`) is a recommended future enhancement, recorded in pipeline.md
 Step 7 and not implemented in v1.
 
+## Round 8 — user review 3: type-change (T) status excluded (Major, live-repro'd)
+- **SEC-R7 [Major]** `--diff-filter=AMRC` excluded git's type-change status `T`. A
+  base-preexisting sensitive NAME held as an innocuous symlink (`server.pem` →
+  /dev/null), replaced by the work branch with a real file carrying key material,
+  is reported as `T server.pem` — dropped by the filter, so the secret-shaped blob
+  shipped (live-repro'd: `git show HEAD:server.pem` = key material, scan exit 0).
+  `T` is an introduction of new content under a sensitive name, same category as
+  A/M. Fix: `--diff-filter=AMRCT`; `T` routes through the same single-path-record
+  branch as A/M (no parser change). 2 bats cases (sensitive T → flagged, red-proven
+  against AMRC; innocuous T → not flagged). This is the same input-SCOPE-axis blind
+  spot as USER2-B, one more git-status value deep — the introduction predicate must
+  cover every way git reports "new content landed under this path" (A/M/R/C/T), not
+  a subset.
+
 ## Final termination
-Phase-3 grand total: 27 findings (7 Critical, 11 Major, 9 Minor) across 7 review
-passes (3 triangulate + 1 convergence + 2 user-review + 1 verification), plus the
+Phase-3 grand total: 28 findings (7 Critical, 12 Major, 9 Minor) across 8 review
+passes (3 triangulate + 1 convergence + 3 user-review + 1 verification), plus the
 classifier root-cause redesign and the range-scan redesign. All fixed; final suite
-178/178 bats green. Recurring lesson (memory): the sensitive-file guard was evaded
+180/180 bats green. Recurring lesson (memory): the sensitive-file guard was evaded
 along THREE independent axes — input DECORATION (filename spelling, 4×), input SCOPE
-(working-tree vs committed history; HEAD vs push target; net-diff vs history range),
-and git-plumbing COMPLETENESS (diff-tree silent on merges). Reviewing one axis
-exhaustively does not close the others; vary the axis, and treat every "git succeeded
-with empty output" as a potential R44 fail-open.
+(working-tree vs committed history; HEAD vs push target; net-diff vs history range;
+A/M/R/C introductions but not T), and git-plumbing COMPLETENESS (diff-tree silent on
+merges). Reviewing one axis exhaustively does not close the others; vary the axis,
+enumerate the introduction predicate over EVERY git status value, and treat every
+"git succeeded with empty output" as a potential R44 fail-open.
