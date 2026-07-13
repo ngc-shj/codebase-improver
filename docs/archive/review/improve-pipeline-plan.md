@@ -823,3 +823,40 @@ the orchestration sequence itself has no automated guard (TEST2-F2).
 Locked 2026-07-13 after 4 review rounds (19 + 15 + 7 + 0 findings, all applied;
 Round 4 returned "No findings" across all three expert perspectives and assessed
 every contract lock-ready).
+
+## Implementation Checklist (Phase 2, Step 2-1)
+
+Greenfield repo — no existing code paths, duplicate implementations, or in-repo
+shared utilities to reconcile. Reusable code lives in the globally-installed
+sibling toolkit and MUST be reused, never reimplemented:
+- `~/.claude/hooks/tri-tmpdir.sh` — run tmpdir create/cleanup
+- `~/.claude/hooks/extract-ci-checks.sh` — C2 resolution tier 3
+- `~/.claude/hooks/llm-commands.sh` — PR title/body drafting (soft dep)
+- `~/.claude/skills/agent-review/review-backend.sh` — step-6 self-review CLI
+
+Files to create (all new; each hook ships with its bats suite in the same batch):
+- Batch A: `hooks/improve-state.sh`, `tests/improve-state.bats` (C1)
+- Batch B: `hooks/improve-verify.sh`, `tests/improve-verify.bats`,
+  `tests/fixtures/make-target-repo.sh` (C2 + shared fixture)
+- Batch C: `hooks/improve-prescreen.sh`, `tests/improve-prescreen.bats` (C3/C4)
+- Batch D: `hooks/improve-rollback.sh`, `hooks/improve-render.sh`,
+  `tests/improve-rollback.bats`, `tests/improve-render.bats` (C8 helpers)
+- Batch E: `skills/improve/{SKILL.md,pipeline.md,tasks/cleanup.md,tasks/coverage.md}`,
+  `improve.config.json.example`, `install.sh`, `README.md` (C5-C9)
+
+Batch order: A ∥ B first (B defines the shared fixture), then C ∥ D ∥ E.
+
+Patterns to follow consistently (from sibling repo conventions):
+- Hooks: `set -u`, header-comment contract (subcommands, schema, exit codes,
+  invariants), jq via `--arg`/`--argjson` only (never string interpolation),
+  diagnostics to stderr, graceful exit outside git repos where contracted.
+- bats: isolated `$BATS_TEST_TMPDIR`, env seams (`IMPROVE_CONFIG`,
+  `IMPROVE_STATE`, `IMPROVE_GATE_TIMEOUT`), PATH stubs, hooks invoked as
+  subprocesses (`run bash "$HOOK" ...`), every guard has a red fixture (RT7).
+
+CI gate parity (Step 2-1 item 7): no CI config exists (SC9 defers it) — parity
+set is empty; this repo's own gate is `bats tests/` run directly. No deferred
+parity entries needed.
+
+Storage-backend schema verification: N/A (state is a jq-managed JSON file; its
+schema is defined by C1 itself).
