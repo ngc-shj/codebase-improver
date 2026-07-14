@@ -161,3 +161,14 @@ Deferred for a later version, tracked in the design plan
 - Windows support — Linux/macOS bash only.
 - Upstreaming a base-branch override to the `pr-create` skill so this skill can go
   back to delegating PR creation to it instead of composing PRs internally.
+
+## Contributing & security
+
+- [CONTRIBUTING.md](CONTRIBUTING.md) — layout, test conventions, how to run the
+  bats suite.
+- [SECURITY.md](SECURITY.md) — the trust boundary, the sensitive-file guard and
+  its filename-only limitation, and how to report a vulnerability.
+
+## License
+
+[MIT](LICENSE) © 2026 NOGUCHI Shoji
