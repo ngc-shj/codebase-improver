@@ -2,6 +2,9 @@
 .DS_Store
 *.swp
 
+# machine-local Claude Code session settings (absolute-path allow lists, etc.)
+.claude/
+
 # never commit local state or secrets
 .env
 .env.*

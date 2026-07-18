@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "defaults": {
+    "tasks": { "cleanup": true, "coverage": true },
+    "budgets": {
+      "max_prs_per_run": 1,
+      "max_files_per_pr": 5,
+      "max_lines_per_pr": 200,
+      "max_candidates_shortlist": 5
+    },
+    "self_review": "agent-review"
+  },
+  "repos": {
+    "/absolute/path/to/repo": {
+      "enabled": true,
+      "base_branch": null,
+      "verify": [],
+      "coverage_command": null
+    }
+  }
+}
